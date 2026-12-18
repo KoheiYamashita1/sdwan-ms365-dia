@@ -1,14 +1,17 @@
 """Payload builders for the policy-object data-prefix and the traffic policy.
 
-The traffic policy is an Application Priority & SLA "traffic-policy" parcel
-with direction `service`. One rule matches the MS365 destination data prefix and
-another matches the MS365 custom-application list (optionally both limited to
-the target sites). Both use the NAT VPN action, so SD-WAN Manager renders them
-into the centralized data policy as `nat use-vpn 0`.
+The NAT DIA rules live in an Application Priority & SLA "traffic-policy"
+parcel: either a dedicated one this tool owns (direction `service`), or an
+existing policy chosen by the operator (direction `service` or `all`), where
+they are added in front of the existing rules. One rule matches the MS365
+destination data prefix and another the MS365 custom-application list
+(optionally both limited to the target sites). Both use the NAT VPN action, so
+SD-WAN Manager renders them into the centralized data policy as `nat use-vpn 0`.
 """
 
 from __future__ import annotations
 
+import copy
 import ipaddress
 import json
 
@@ -17,6 +20,10 @@ SEQUENCE_ID = 1
 URL_SEQUENCE_ID = 11
 COUNTER_NAME = "ms365_dia"
 URL_COUNTER_NAME = "ms365_dia_urls"
+SEQUENCE_NAME = "ms365-dia"
+URL_SEQUENCE_NAME = "ms365-dia-urls"
+OWN_SEQUENCE_NAMES = (SEQUENCE_NAME, URL_SEQUENCE_NAME)
+ADD_TO_DIRECTIONS = ("service", "all")
 
 
 def _global(value: object) -> dict:
@@ -60,23 +67,17 @@ def _nat_action(nat_fallback: bool, dia_interfaces: list[str]) -> dict:
     return {"nat": nat}
 
 
-def traffic_policy_payload(name: str, vpns: list[str], prefix_parcel_id: str | None,
-                           app_list_parcel_id: str | None, site_uuids: list[str],
-                           nat_fallback: bool, dia_interfaces: list[str]) -> dict:
-    """Build the NAT DIA traffic policy.
-
-    Rule 1 matches the destination data-prefix (MS365 IPs); rule 11 matches the
-    custom-application list (MS365 URLs). Either may be absent.
-    """
+def ms365_sequences(prefix_parcel_id: str | None, app_list_parcel_id: str | None, site_uuids: list[str],
+                    nat_fallback: bool, dia_interfaces: list[str]) -> list[dict]:
+    """The NAT DIA rules: destination data-prefix (MS365 IPs) and app list (MS365 URLs)."""
     if not prefix_parcel_id and not app_list_parcel_id:
         raise ValueError("a traffic policy needs a data-prefix, an application list, or both")
     site_match = [{"hierarchyUuid": _global(sorted(site_uuids))}] if site_uuids else []
-
     sequences = []
     if prefix_parcel_id:
         sequences.append({
             "sequenceId": _global(SEQUENCE_ID),
-            "sequenceName": _global("ms365-dia"),
+            "sequenceName": _global(SEQUENCE_NAME),
             "sequenceIpType": _global("ipv4"),
             "baseAction": _global("accept"),
             "match": {"entries": [{"destinationDataPrefixList": {"refId": _global(prefix_parcel_id)}}] + site_match},
@@ -85,20 +86,64 @@ def traffic_policy_payload(name: str, vpns: list[str], prefix_parcel_id: str | N
     if app_list_parcel_id:
         sequences.append({
             "sequenceId": _global(URL_SEQUENCE_ID),
-            "sequenceName": _global("ms365-dia-urls"),
+            "sequenceName": _global(URL_SEQUENCE_NAME),
             "sequenceIpType": _global("all"),
             "baseAction": _global("accept"),
             "match": {"entries": [{"appList": {"refId": _global(app_list_parcel_id)}}] + site_match},
             "actions": [_nat_action(nat_fallback, dia_interfaces), {"count": _global(URL_COUNTER_NAME)}],
         })
+    return sequences
+
+
+def traffic_policy_payload(name: str, vpns: list[str], prefix_parcel_id: str | None,
+                           app_list_parcel_id: str | None, site_uuids: list[str],
+                           nat_fallback: bool, dia_interfaces: list[str]) -> dict:
+    """A dedicated traffic policy owned by this tool (direction `service`)."""
     data = {
         "dataDefaultAction": _global("accept"),
         "simpleFlow": _global(True),
         "hasCorViaSig": _global(False),
         "target": {"vpn": _global(sorted(vpns)), "direction": _global("service")},
-        "sequences": sequences,
+        "sequences": ms365_sequences(prefix_parcel_id, app_list_parcel_id, site_uuids, nat_fallback, dia_interfaces),
     }
     return {"name": name, "description": MANAGED_DESCRIPTION, "data": data}
+
+
+def sequence_name(sequence: dict) -> str:
+    return str((sequence.get("sequenceName") or {}).get("value", ""))
+
+
+def is_own_sequence(sequence: dict) -> bool:
+    return sequence_name(sequence) in OWN_SEQUENCE_NAMES
+
+
+def policy_direction(payload: dict) -> str:
+    return str(payload.get("data", {}).get("target", {}).get("direction", {}).get("value", ""))
+
+
+def policy_vpns(payload: dict) -> list[str]:
+    value = payload.get("data", {}).get("target", {}).get("vpn", {}).get("value", [])
+    return list(value) if isinstance(value, list) else [str(value)]
+
+
+def merge_into_existing(existing: dict, own: list[dict]) -> dict:
+    """Put this tool's rules first in someone else's policy and leave every other rule as it is.
+
+    Data policy sequences are evaluated in sequence-number order, so the rules are
+    renumbered 1, 11, 21, ... (the numbering SD-WAN Manager's UI uses). Earlier
+    copies of this tool's rules, found by sequence name, are replaced.
+    """
+    if policy_direction(existing) not in ADD_TO_DIRECTIONS:
+        raise ValueError(
+            f"traffic policy {existing.get('name')!r} has direction {policy_direction(existing)!r}; "
+            "NAT DIA rules can only be added to a policy with direction service or all")
+    payload = copy.deepcopy(existing)
+    others = [q for q in payload.get("data", {}).get("sequences", []) if not is_own_sequence(q)]
+    merged = copy.deepcopy(own) + others
+    for index, sequence in enumerate(merged):
+        sequence["sequenceId"] = _global(index * 10 + 1)
+    payload["data"]["sequences"] = merged
+    return payload
 
 
 def _sort_key(item: object) -> str:

@@ -5,7 +5,8 @@ from pathlib import Path
 from ms365_dia.config import load_settings
 from ms365_dia.sdwan import SdwanApi, SdwanError
 from ms365_dia.selection import Selection, default_selection
-from ms365_dia.sync import StateStore, run_sync
+from ms365_dia.snapshots import SnapshotStore
+from ms365_dia.sync import LiveSource, SnapshotSource, StateStore, run_sync
 from tests.fakes import SITE_UUID, FakeManager, FakeMs365
 
 ENDPOINTS_V1 = [
@@ -33,13 +34,20 @@ class SyncTestBase(unittest.TestCase):
         self.api = SdwanApi(self.manager, sleep=lambda _: None)
         self.store = StateStore(self.settings.state_file)
         self.ms = FakeMs365("2026113000", ENDPOINTS_V1)
+        self.snapshots = SnapshotStore(Path(self.tmp.name) / "snapshots")
+        self.source = "live"
 
     def settings_with(self, **extra):
         return load_settings(dict(ENV, STATE_FILE=str(Path(self.tmp.name) / "state.json"), **extra))
 
     def run_once(self, selection: Selection | None = None, **kwargs):
         selection = selection or default_selection(self.settings)
-        return run_sync(self.settings, selection, self.api, lambda _cid: self.ms, self.store, **kwargs)
+        return run_sync(self.settings, selection, self.api, self.make_source, self.store, **kwargs)
+
+    def make_source(self, _client_request_id: str):
+        if self.source == "live":
+            return LiveSource(self.ms, self.snapshots, "Worldwide", "")
+        return SnapshotSource(self.snapshots.resolve(self.source, "Worldwide"))
 
     def parcel(self, parcel_type: str) -> dict:
         return next(p for p in self.manager.parcels["policy-object"] if p["parcelType"] == parcel_type)
@@ -246,6 +254,121 @@ class UrlSyncTest(SyncTestBase):
         result = self.run_once()
         self.assertTrue(result.deployed)
         self.assertEqual(len(self.manager.custom_apps), 1)
+
+
+class OfflineMs365:
+    """Stands in for Microsoft when the PC cannot reach it."""
+
+    def latest_version(self) -> str:
+        raise AssertionError("Microsoft must not be contacted")
+
+    endpoints = latest_version
+
+
+class SnapshotSyncTest(SyncTestBase):
+    """Deploying Microsoft 365 data that was fetched and saved earlier."""
+
+    def entries(self) -> list[str]:
+        return [e["ipv4Address"]["value"] for e in self.object_parcel()["payload"]["data"]["entries"]]
+
+    def test_live_run_saves_a_snapshot_and_records_it(self) -> None:
+        result = self.run_once()
+        saved = self.snapshots.list()
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(result.snapshot_id, saved[0]["id"])
+        self.assertEqual(self.store.load()["snapshot_id"], saved[0]["id"])
+
+    def test_saved_snapshot_deploys_without_microsoft(self) -> None:
+        self.snapshots.save("Worldwide", "", "2026113000", ENDPOINTS_V1)
+        self.ms, self.source = OfflineMs365(), "latest"
+        result = self.run_once()
+        self.assertTrue(result.deployed)
+        self.assertEqual(self.entries(), ["13.107.6.152", "40.96.0.0"])
+
+    def test_choosing_an_older_snapshot_rolls_back(self) -> None:
+        old, _ = self.snapshots.save("Worldwide", "", "2026113000", ENDPOINTS_V1)
+        self.snapshots.save("Worldwide", "", "2026123000", ENDPOINTS_V2)
+        self.source = "latest"
+        self.run_once()
+        self.assertEqual(len(self.entries()), 3)
+        self.source = old.id
+        result = self.run_once()
+        self.assertEqual(result.changes, ["update data-prefix MS365_DIA_IPV4 (+0 -1)"])
+        self.assertEqual(self.store.load()["snapshot_id"], old.id)
+
+    def test_same_snapshot_again_changes_nothing(self) -> None:
+        self.snapshots.save("Worldwide", "", "2026113000", ENDPOINTS_V1)
+        self.source = "latest"
+        self.run_once()
+        writes = len(self.manager.writes)
+        self.assertEqual(self.run_once().changes, [])
+        self.assertEqual(len(self.manager.writes), writes)
+
+
+def foreign_sequence(seq_id: int, name: str) -> dict:
+    return {"sequenceId": {"optionType": "global", "value": seq_id},
+            "sequenceName": {"optionType": "global", "value": name},
+            "baseAction": {"optionType": "global", "value": "accept"},
+            "match": {"entries": [{"dscp": {"optionType": "global", "value": [46]}}]}, "actions": []}
+
+
+class ExistingPolicyTest(SyncTestBase):
+    """TRAFFIC_POLICY_MODE=existing: add the rules to a policy the operator chose."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.settings = self.settings_with(TRAFFIC_POLICY_MODE="existing", TRAFFIC_POLICY_NAME="Corp_Policy")
+        self.manager.parcels["application-priority"].append({
+            "parcelId": "dddddddd-0000-0000-0000-000000000001", "parcelType": "traffic-policy",
+            "payload": {"name": "Corp_Policy", "description": "owned by the network team", "data": {
+                "target": {"direction": {"optionType": "global", "value": "service"},
+                           "vpn": {"optionType": "global", "value": ["Corporate_Users"]}},
+                "sequences": [foreign_sequence(1, "voice"), foreign_sequence(11, "video")]}}})
+
+    def policy(self) -> dict:
+        return next(p for p in self.manager.parcels["application-priority"]
+                    if p["payload"]["name"] == "Corp_Policy")["payload"]
+
+    def layout(self) -> list[tuple[int, str]]:
+        return [(q["sequenceId"]["value"], q["sequenceName"]["value"]) for q in self.policy()["data"]["sequences"]]
+
+    def test_rules_go_first_and_others_are_kept_and_renumbered(self) -> None:
+        result = self.run_once()
+        self.assertTrue(result.deployed)
+        self.assertEqual(result.changes[-1], "add MS365 rules to traffic-policy Corp_Policy")
+        self.assertEqual(self.layout(), [(1, "ms365-dia"), (11, "voice"), (21, "video")])
+        self.assertEqual(self.policy()["description"], "owned by the network team")
+        self.assertFalse(any(p["payload"]["name"] == "MS365_DIA" for p in self.manager.parcels["application-priority"]))
+
+    def test_second_run_changes_nothing(self) -> None:
+        self.run_once()
+        writes = len(self.manager.writes)
+        self.assertEqual(self.run_once().changes, [])
+        self.assertEqual(len(self.manager.writes), writes)
+
+    def test_url_rule_is_added_and_removed_with_the_selection(self) -> None:
+        self.run_once(Selection(mode="all"))
+        self.assertEqual(self.layout(), [(1, "ms365-dia"), (11, "ms365-dia-urls"), (21, "voice"), (31, "video")])
+        self.run_once(Selection(mode="subset", ip_set_ids=[1]))
+        self.assertEqual(self.layout(), [(1, "ms365-dia"), (11, "voice"), (21, "video")])
+
+    def test_rule_added_by_operator_later_is_kept(self) -> None:
+        self.run_once()
+        self.policy()["data"]["sequences"].append(foreign_sequence(31, "added-later"))
+        result = self.run_once()
+        self.assertEqual(result.changes, [])
+        self.assertEqual(self.layout()[-1], (31, "added-later"))
+
+    def test_tunnel_policy_is_refused(self) -> None:
+        self.policy()["data"]["target"]["direction"]["value"] = "tunnel"
+        with self.assertRaisesRegex(SdwanError, "direction"):
+            self.run_once()
+        self.assertFalse(any(path.endswith("/device/deploy") for _, path in self.manager.writes))
+
+    def test_missing_policy_is_refused(self) -> None:
+        self.settings = self.settings_with(TRAFFIC_POLICY_MODE="existing", TRAFFIC_POLICY_NAME="Nope")
+        with self.assertRaisesRegex(SdwanError, "not found"):
+            self.run_once()
 
 
 if __name__ == "__main__":

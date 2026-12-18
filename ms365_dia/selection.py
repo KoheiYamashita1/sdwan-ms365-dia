@@ -135,19 +135,21 @@ def default_selection(settings: Settings) -> Selection:
     return selection
 
 
-def load_selection(settings: Settings) -> Selection:
-    path = settings.selection_file
+def load_selection_at(path: Path, fallback: Selection) -> Selection:
     if not path.is_file():
-        return default_selection(settings)
+        return fallback
     try:
         return Selection.from_json(json.loads(path.read_text(encoding="utf-8")))
     except json.JSONDecodeError as exc:
         raise SelectionError(f"{path} is not valid JSON: {exc}") from exc
 
 
-def save_selection(settings: Settings, selection: Selection) -> None:
+def load_selection(settings: Settings) -> Selection:
+    return load_selection_at(settings.selection_file, default_selection(settings))
+
+
+def save_selection(path: Path, selection: Selection) -> None:
     selection.validate()
-    path = settings.selection_file
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(selection.to_json(), indent=2) + "\n", encoding="utf-8")

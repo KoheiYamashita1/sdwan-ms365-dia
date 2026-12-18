@@ -4,15 +4,37 @@ import tempfile
 import threading
 import time
 import unittest
-from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
 from ms365_dia import web
-from ms365_dia.config import ConfigError, load_settings
+from ms365_dia.config import ConfigError, load_settings, parse_env_file
 from ms365_dia.ms365 import parse_endpoint_sets
-from ms365_dia.selection import Selection, SelectionError, apply_selection, load_selection, url_is_supported
-from tests.test_sync import ENDPOINTS_V1, ENV
+from ms365_dia.schedule import LaunchdScheduler
+from ms365_dia.selection import Selection, SelectionError, apply_selection, load_selection_at, url_is_supported
+from ms365_dia.sync import SyncResult
+from ms365_dia.vmanage import VManageError
+from tests.test_sync import ENDPOINTS_V1, ENDPOINTS_V2, ENV
+from tests.test_units import FakeLaunchctl
+
+
+def traffic_policy(name: str, direction: str, vpns: list[str], managed: bool = False) -> dict:
+    return {"id": f"id-{name}", "name": name, "description": "", "direction": direction, "vpns": vpns,
+            "sequenceCount": 1, "sequences": [], "hasOwnRules": False, "managed": managed,
+            "canAddRules": direction in ("service", "all")}
+
+
+DISCOVERY = {
+    "collectedAt": "2026-12-18T00:00:00+00:00", "managerVersion": "20.18.1",
+    "edges": [{"id": "dev-2", "hostName": "BR2", "systemIp": "192.0.2.2", "siteId": "2"}],
+    "configGroups": [{"id": "cg", "name": "CG", "serviceVpns": ["Corporate_Users", "Guest"], "deviceIds": ["dev-2"]}],
+    "policyGroups": [{
+        "id": "pg", "name": "PG", "description": "", "appPriorityProfile": "APP", "hasPolicyObjectProfile": True,
+        "devices": [{"id": "dev-2", "hostName": "BR2", "systemIp": "192.0.2.2", "siteId": "2", "upToDate": True}],
+        "trafficPolicies": [traffic_policy("AAR", "tunnel", ["Corporate_Users"]),
+                            traffic_policy("Guest_Policy", "service", ["Guest"])],
+    }],
+}
 
 
 class SelectionTest(unittest.TestCase):
@@ -45,29 +67,35 @@ class SelectionTest(unittest.TestCase):
             with self.assertRaises(SelectionError):
                 Selection.from_json(bad)
 
-    def test_signature_ignores_known_ids(self) -> None:
+    def test_signature_ignores_known_ids_and_ids_in_all_mode(self) -> None:
         a = Selection(mode="subset", ip_set_ids=[1], known_set_ids=[1])
         b = Selection(mode="subset", ip_set_ids=[1], known_set_ids=[1, 2])
         self.assertEqual(a.signature(), b.signature())
+        self.assertEqual(Selection(mode="all", ip_set_ids=[1]).signature(), Selection(mode="all").signature())
 
     def test_web_host_must_be_loopback(self) -> None:
         with self.assertRaises(ConfigError):
             load_settings(dict(ENV, WEB_HOST="0.0.0.0"))
 
 
-class WebTest(unittest.TestCase):
+class WebTestBase(unittest.TestCase):
+    env_values = ENV
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.settings = load_settings(dict(
-            ENV, STATE_FILE=str(Path(self.tmp.name) / "state.json"),
-            SELECTION_FILE=str(Path(self.tmp.name) / "selection.json")))
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), type("H", (web.Handler,), {}))
-        self.port = self.server.server_address[1]
-        self.app = web.AppState(self.settings, self.port)
-        self.app._catalog = (time.monotonic(), "2026113000", parse_endpoint_sets(ENDPOINTS_V1))
-        self.server.RequestHandlerClass.app = self.app
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.root = Path(self.tmp.name)
+        self.state_dir = self.root / "state"
+        self.env_file = self.root / ".env"
+        values = dict(self.env_values, STATE_FILE=str(self.state_dir / "state.json"),
+                      SELECTION_FILE=str(self.state_dir / "selection.json"))
+        self.env_file.write_text("".join(f"{k}={v}\n" for k, v in values.items()), encoding="utf-8")
+        self.server, self.app = web.make_server(self.env_file, port=0)
+        self.port = self.app.options.port
+        self.launchctl = FakeLaunchctl()
+        self.app.scheduler = LaunchdScheduler(self.launchctl, self.root / "agents", uid=501)
+        self.app.project_dir = self.root
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
@@ -81,46 +109,55 @@ class WebTest(unittest.TestCase):
         conn.close()
         return response, data
 
-    def post(self, path: str, body: object, **headers):
-        return self.call("POST", path, body, dict({"X-CSRF-Token": self.app.token}, **headers))
+    def get(self, path: str):
+        response, data = self.call("GET", path)
+        return response.status, json.loads(data) if data else None
 
-    def test_index_embeds_token_and_sets_security_headers(self) -> None:
-        response, body = self.call("GET", "/")
-        self.assertEqual(response.status, 200)
-        self.assertIn(self.app.token.encode(), body)
-        self.assertNotIn(b"__CSRF_TOKEN__", body)
-        self.assertIn("default-src 'none'", response.getheader("Content-Security-Policy"))
-        self.assertEqual(response.getheader("X-Frame-Options"), "DENY")
+    def post(self, path: str, body: object, **headers):
+        response, data = self.call("POST", path, body, dict({"X-CSRF-Token": self.app.token}, **headers))
+        return response.status, json.loads(data) if data else None
+
+    def save_snapshot(self, records=ENDPOINTS_V1, version="2026113000"):
+        snapshot, _ = self.app.snapshots.save("Worldwide", "", version, records)
+        return snapshot
+
+    def write_discovery(self, data: dict = DISCOVERY) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "discovery.json").write_text(json.dumps(data), encoding="utf-8")
+
+
+class PagesAndSecurityTest(WebTestBase):
+    def test_root_goes_to_apply_once_connected(self) -> None:
+        response, _ = self.call("GET", "/")
+        self.assertEqual((response.status, response.getheader("Location")), (302, "/apply"))
+
+    def test_every_page_embeds_token_and_sets_security_headers(self) -> None:
+        for path in web.PAGES:
+            response, body = self.call("GET", path)
+            self.assertEqual(response.status, 200, path)
+            self.assertIn(self.app.token.encode(), body)
+            self.assertNotIn(b"__CSRF_TOKEN__", body)
+            self.assertIn("default-src 'none'", response.getheader("Content-Security-Policy"))
+            self.assertEqual(response.getheader("X-Frame-Options"), "DENY")
+
+    def test_assets_are_served_and_unknown_paths_are_404(self) -> None:
+        for path, content_type in web.ASSETS.items():
+            response, body = self.call("GET", path)
+            self.assertEqual((response.status, response.getheader("Content-Type")), (200, content_type), path)
+            self.assertTrue(body)
+        self.assertEqual(self.call("GET", "/static/../web.py")[0].status, 404)
+        self.assertEqual(self.call("GET", "/api/nope")[0].status, 404)
 
     def test_foreign_host_header_is_rejected(self) -> None:
-        response, _ = self.call("GET", "/api/state", headers={"Host": "evil.example.com"})
+        response, _ = self.call("GET", "/api/status", headers={"Host": "evil.example.com"})
         self.assertEqual(response.status, 403)
 
     def test_post_needs_token_and_matching_origin(self) -> None:
-        response, _ = self.call("POST", "/api/preview", {"selection": {"mode": "all"}})
-        self.assertEqual(response.status, 403)
-        response, _ = self.post("/api/preview", {"selection": {"mode": "all"}}, Origin="http://evil.example.com")
-        self.assertEqual(response.status, 403)
-        response, _ = self.post("/api/preview", {"selection": {"mode": "all"}},
-                                Origin=f"http://127.0.0.1:{self.port}")
-        self.assertEqual(response.status, 200)
-
-    def test_preview_and_save_selection(self) -> None:
-        selection = {"mode": "subset", "ip_set_ids": [1], "url_set_ids": [3]}
-        response, body = self.post("/api/preview", {"selection": selection})
-        result = json.loads(body)
-        self.assertEqual(result["prefixes"], ["13.107.6.152/31"])
-        self.assertEqual(result["skippedUrls"], ["autodiscover.*.onmicrosoft.com"])
-        response, _ = self.post("/api/selection", {"selection": selection})
-        self.assertEqual(response.status, 200)
-        saved = load_selection(self.settings)
-        self.assertEqual(saved.ip_set_ids, [1])
-        self.assertEqual(saved.known_set_ids, [1, 2, 3])
-
-    def test_invalid_selection_is_400_and_not_saved(self) -> None:
-        response, _ = self.post("/api/selection", {"selection": {"mode": "subset", "extra_urls": ["a.*.com"]}})
-        self.assertEqual(response.status, 400)
-        self.assertFalse(self.settings.selection_file.exists())
+        self.save_snapshot()
+        body = {"selection": {"mode": "all"}}
+        self.assertEqual(self.call("POST", "/api/preview", body)[0].status, 403)
+        self.assertEqual(self.post("/api/preview", body, Origin="http://evil.example.com")[0], 403)
+        self.assertEqual(self.post("/api/preview", body, Origin=f"http://127.0.0.1:{self.port}")[0], 200)
 
     def test_oversized_body_is_rejected_without_reading_it(self) -> None:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
@@ -132,37 +169,206 @@ class WebTest(unittest.TestCase):
         self.assertEqual(conn.getresponse().status, 413)
         conn.close()
 
+    def test_status_never_contains_the_password(self) -> None:
+        response, body = self.call("GET", "/api/status")
+        self.assertEqual(response.status, 200)
+        self.assertNotIn(ENV["VMANAGE_PASSWORD"].encode(), body)
+        status = json.loads(body)
+        self.assertTrue(status["connection"]["passwordSet"])
+        self.assertTrue(status["ready"])
+
+
+class UnconfiguredTest(WebTestBase):
+    env_values = {}
+
+    def test_root_goes_to_setup_and_status_reports_missing(self) -> None:
+        response, _ = self.call("GET", "/")
+        self.assertEqual(response.getheader("Location"), "/setup")
+        status, data = self.get("/api/status")
+        self.assertEqual(status, 200)
+        self.assertFalse(data["connection"]["configured"])
+        self.assertFalse(data["ready"])
+
+    def test_connection_is_tested_then_saved_without_echoing_the_password(self) -> None:
+        with mock.patch.object(web, "test_connection", return_value="20.18.1") as tested:
+            status, data = self.post("/api/connection", {"url": "https://manager.example.com/", "username": "admin",
+                                                         "password": "s3cret pass", "verifySsl": False})
+        self.assertEqual((status, data["managerVersion"]), (200, "20.18.1"))
+        self.assertNotIn("s3cret", json.dumps(data))
+        self.assertEqual(tested.call_args[0][0].url, "https://manager.example.com")
+        saved = parse_env_file(self.env_file)
+        self.assertEqual((saved["VMANAGE_URL"], saved["VMANAGE_PASSWORD"]), ("https://manager.example.com", "s3cret pass"))
+
+        with mock.patch.object(web, "test_connection", return_value="20.18.1") as tested:
+            status, _ = self.post("/api/connection", {"url": "https://manager.example.com", "username": "admin2"})
+        self.assertEqual(status, 200)
+        self.assertEqual(tested.call_args[0][0].password, "s3cret pass", "a blank password keeps the saved one")
+
+    def test_failed_login_saves_nothing(self) -> None:
+        with mock.patch.object(web, "test_connection", side_effect=VManageError("HTTP 401", 401, "")):
+            status, data = self.post("/api/connection", {"url": "https://m.example.com", "username": "a", "password": "b"})
+        self.assertEqual(status, 400)
+        self.assertNotIn("VMANAGE_URL", parse_env_file(self.env_file))
+
+    def test_catalog_without_snapshot_is_409(self) -> None:
+        self.assertEqual(self.get("/api/catalog")[0], 409)
+
+
+class TargetTest(WebTestBase):
+    def base(self, **extra) -> dict:
+        return dict({"policyGroup": "PG", "devices": ["BR2"], "mode": "dedicated", "policyName": "MS365_DIA",
+                     "serviceVpns": ["Corporate_Users"], "restrictToSites": True, "natFallback": False,
+                     "diaInterfaces": ["GigabitEthernet1"]}, **extra)
+
+    def test_needs_discovery_first(self) -> None:
+        self.assertEqual(self.post("/api/target", self.base())[0], 409)
+
+    def test_dedicated_target_is_written_to_env(self) -> None:
+        self.write_discovery()
+        status, data = self.post("/api/target", self.base())
+        self.assertEqual(status, 200, data)
+        saved = parse_env_file(self.env_file)
+        self.assertEqual((saved["TRAFFIC_POLICY_MODE"], saved["SERVICE_VPNS"], saved["NAT_FALLBACK"]),
+                         ("dedicated", "Corporate_Users", "false"))
+        self.assertEqual(saved["VMANAGE_PASSWORD"], ENV["VMANAGE_PASSWORD"], "other keys are kept")
+        self.assertEqual(self.get("/api/target")[1]["diaInterfaces"], ["GigabitEthernet1"])
+
+    def test_existing_target(self) -> None:
+        self.write_discovery()
+        status, _ = self.post("/api/target", self.base(mode="existing", policyName="Guest_Policy"))
+        self.assertEqual(status, 200)
+        self.assertEqual(parse_env_file(self.env_file)["TRAFFIC_POLICY_NAME"], "Guest_Policy")
+
+    def test_invalid_targets_are_refused(self) -> None:
+        self.write_discovery()
+        cases = {
+            "unknown group": self.base(policyGroup="Nope"),
+            "device not in group": self.base(devices=["BR9"]),
+            "tunnel policy": self.base(mode="existing", policyName="AAR"),
+            "unmanaged same name": self.base(policyName="Guest_Policy", serviceVpns=["Corporate_Users"]),
+            "overlapping service policy": self.base(serviceVpns=["Guest"]),
+            "no vpn": self.base(serviceVpns=[]),
+            "bad interface": self.base(diaInterfaces=["Gi1; rm"]),
+        }
+        before = self.env_file.read_text(encoding="utf-8")
+        for label, body in cases.items():
+            self.assertEqual(self.post("/api/target", body)[0], 400, label)
+        self.assertEqual(self.env_file.read_text(encoding="utf-8"), before)
+
+
+class SelectionApiTest(WebTestBase):
     def test_catalog_shows_env_filter_as_ticks(self) -> None:
-        response, body = self.call("GET", "/api/catalog")
-        data = json.loads(body)
+        snapshot = self.save_snapshot()
+        status, data = self.get("/api/catalog")
+        self.assertEqual(status, 200)
+        self.assertEqual(data["snapshot"]["id"], snapshot.id)
         self.assertEqual(data["selection"]["mode"], "subset")
         self.assertEqual(data["selection"]["ip_set_ids"], [1, 2])
         self.assertFalse(data["saved"])
 
-    def test_run_job_is_single_and_reports_result(self) -> None:
-        gate = threading.Event()
+    def test_preview_and_save_use_the_chosen_snapshot(self) -> None:
+        old = self.save_snapshot()
+        self.save_snapshot(ENDPOINTS_V2, "2026123000")
+        selection = {"mode": "subset", "ip_set_ids": [1, 4], "url_set_ids": [3]}
+        status, result = self.post("/api/preview", {"selection": selection})
+        self.assertEqual(result["prefixes"], ["13.107.6.152/31", "52.120.0.0/14"])
+        self.assertEqual(result["skippedUrls"], ["autodiscover.*.onmicrosoft.com"])
+        status, result = self.post("/api/preview", {"selection": selection, "snapshot": old.id})
+        self.assertEqual(result["prefixes"], ["13.107.6.152/31"])
+        self.assertEqual(self.post("/api/selection", {"selection": selection, "snapshot": old.id})[0], 200)
+        saved = load_selection_at(self.app.options.selection_file, Selection())
+        self.assertEqual((saved.ip_set_ids, saved.known_set_ids), ([1, 4], [1, 2, 3]))
 
-        def fake_execute(settings, dry_run=False, force=False):
+    def test_invalid_input_is_400_and_not_saved(self) -> None:
+        self.save_snapshot()
+        status, _ = self.post("/api/selection", {"selection": {"mode": "subset", "extra_urls": ["a.*.com"]}})
+        self.assertEqual(status, 400)
+        self.assertFalse(self.app.options.selection_file.exists())
+        self.assertEqual(self.post("/api/preview", {"selection": {"mode": "all"}, "snapshot": "live"})[0], 400)
+        self.assertEqual(self.post("/api/preview", {"selection": {"mode": "all"}, "snapshot": "../x"})[0], 400)
+
+
+class SnapshotApiTest(WebTestBase):
+    def test_list_diff_and_delete(self) -> None:
+        old = self.save_snapshot()
+        new = self.save_snapshot(ENDPOINTS_V2, "2026123000")
+        status, data = self.get("/api/snapshots")
+        self.assertEqual([s["id"] for s in data["snapshots"]], [new.id, old.id])
+        status, diff = self.get(f"/api/diff?from={old.id}&to=latest")
+        self.assertEqual(status, 200)
+        self.assertEqual([(s["id"], s["status"]) for s in diff["sets"]["sets"]], [(4, "added")])
+        self.assertEqual(diff["selection"]["prefixes"]["added"], ["52.120.0.0/14"])
+        self.assertEqual(self.get("/api/diff?from=applied&to=latest")[0], 409)
+        self.assertEqual(self.post("/api/snapshots/delete", {"id": old.id})[0], 200)
+        self.assertEqual(len(self.get("/api/snapshots")[1]["snapshots"]), 1)
+        self.assertEqual(self.post("/api/snapshots/delete", {"id": "../../.env"})[0], 400)
+
+    def test_diff_against_what_was_applied(self) -> None:
+        self.save_snapshot(ENDPOINTS_V2, "2026123000")
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "state.json").write_text(json.dumps(
+            {"prefixes": ["13.107.6.152/31", "40.96.0.0/13"], "urls": [], "ms365_version": "2026113000"}))
+        status, diff = self.get("/api/diff?from=applied&to=latest")
+        self.assertEqual(status, 200)
+        self.assertIsNone(diff["sets"])
+        self.assertEqual(diff["selection"]["prefixes"], {"added": ["52.120.0.0/14"], "removed": []})
+
+
+class RunAndScheduleTest(WebTestBase):
+    def wait_for_job(self) -> dict:
+        for _ in range(100):
+            job = self.get("/api/job")[1]
+            if not job["running"]:
+                return job
+            time.sleep(0.05)
+        self.fail("job did not finish")
+
+    def test_run_job_is_single_and_reports_result(self) -> None:
+        self.save_snapshot()
+        gate = threading.Event()
+        seen = {}
+
+        def fake_execute(settings, dry_run=False, force=False, trigger="cli", source="live"):
+            seen.update(dry_run=dry_run, trigger=trigger, source=source)
             web.log.info("working dry_run=%s", dry_run)
             gate.wait(5)
+            return SyncResult(changes=["update x"])
 
         with mock.patch.object(web, "execute_sync", fake_execute):
-            response, _ = self.post("/api/run", {"kind": "dry_run"})
-            self.assertEqual(response.status, 200)
-            response, _ = self.post("/api/run", {"kind": "apply"})
-            self.assertEqual(response.status, 409)
+            self.assertEqual(self.post("/api/run", {"kind": "dry_run", "source": "latest"})[0], 200)
+            self.assertEqual(self.post("/api/run", {"kind": "apply", "source": "latest"})[0], 409)
             gate.set()
-            for _ in range(50):
-                job = json.loads(self.call("GET", "/api/job")[1])
-                if not job["running"]:
-                    break
-                time.sleep(0.05)
-        self.assertTrue(job["ok"])
+            job = self.wait_for_job()
+        self.assertEqual((job["ok"], job["changes"]), (True, ["update x"]))
+        self.assertEqual(seen, {"dry_run": True, "trigger": "web", "source": "latest"})
         self.assertTrue(any("dry_run=True" in line for line in job["lines"]))
 
-    def test_unknown_run_kind_is_rejected(self) -> None:
-        response, _ = self.post("/api/run", {"kind": "rm -rf"})
-        self.assertEqual(response.status, 400)
+    def test_run_input_is_validated(self) -> None:
+        self.assertEqual(self.post("/api/run", {"kind": "rm -rf"})[0], 400)
+        self.assertEqual(self.post("/api/run", {"kind": "apply", "source": "../../x"})[0], 400)
+        self.assertEqual(self.post("/api/run", {"kind": "apply", "source": "latest"})[0], 400, "no snapshot yet")
+
+    def test_history_lists_runs_and_serves_logs(self) -> None:
+        history = web.History(self.state_dir)
+        with history.record("cli", "fetch"):
+            web.log.warning("fetched something")
+        status, data = self.get("/api/history")
+        run_id = data["runs"][0]["id"]
+        status, log_data = self.get(f"/api/history/log?id={run_id}")
+        self.assertIn("fetched something", log_data["text"])
+        self.assertEqual(self.get("/api/history/log?id=../state")[0], 400)
+
+    def test_schedule_register_and_remove(self) -> None:
+        status, data = self.get("/api/schedule")
+        self.assertEqual((status, data["status"]["installed"]), (200, False))
+        self.assertEqual(self.post("/api/schedule", {"intervalHours": 5, "minute": 0})[0], 400)
+        self.assertEqual(self.post("/api/schedule", {"intervalHours": 6, "minute": 7, "action": "rm"})[0], 400)
+        status, data = self.post("/api/schedule", {"intervalHours": 6, "minute": 7, "action": "fetch-only"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual((data["status"]["intervalHours"], data["status"]["action"]), (6, "fetch-only"))
+        self.assertEqual(self.get("/api/status")[1]["schedule"]["intervalHours"], 6)
+        status, data = self.post("/api/schedule/remove", {})
+        self.assertEqual((status, data["status"]["installed"]), (200, False))
 
 
 if __name__ == "__main__":

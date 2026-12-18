@@ -10,6 +10,8 @@ application, which is tracked by id in the state file):
   data-prefix       MS365 IPv4 prefixes
   custom application  MS365 URLs (name ends in -Custom), plus an app-list parcel
   traffic-policy    NAT DIA rules for the prefix list and the app list
+                    (TRAFFIC_POLICY_MODE=existing: only this tool's rules, identified by
+                    sequence name, inside a policy the operator chose)
 """
 
 from __future__ import annotations
@@ -24,11 +26,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import Settings
-from .ms365 import EndpointSet, Ms365Client, parse_endpoint_sets
+from .ms365 import EndpointSet, Ms365Client
+from .snapshots import Snapshot, SnapshotStore
 from .policy import (
     MANAGED_DESCRIPTION,
     app_list_payload,
     data_prefix_payload,
+    merge_into_existing,
+    ms365_sequences,
     payload_matches,
     prefixes_from_payload,
     traffic_policy_payload,
@@ -67,6 +72,8 @@ class SyncResult:
     prefixes: list[str] = field(default_factory=list)
     urls: list[str] = field(default_factory=list)
     skipped_urls: list[str] = field(default_factory=list)
+    version: str = ""
+    snapshot_id: str = ""
 
 
 def _now() -> str:
@@ -126,19 +133,57 @@ def _log_diff(label: str, added: list[str], removed: list[str]) -> None:
             log.info("  %s ... and %d more %s", sign, len(items) - MAX_LOGGED_ITEMS, label)
 
 
-def fetch_endpoint_sets(settings: Settings, ms: Ms365Client, selection: Selection) -> list[EndpointSet]:
-    areas = selection.service_areas if selection.mode == "filter" else []
-    return parse_endpoint_sets(ms.endpoints(areas, settings.ms365_tenant))
+class LiveSource:
+    """Ask Microsoft now and save what was fetched as a snapshot."""
+
+    def __init__(self, ms: Ms365Client, snapshots: SnapshotStore, instance: str, tenant: str) -> None:
+        self.ms, self.snapshots, self.instance, self.tenant = ms, snapshots, instance, tenant
+        self.snapshot_id = ""
+        self._version = ""
+
+    @property
+    def label(self) -> str:
+        return f"Microsoft 365 {self.instance} (live)"
+
+    def version(self) -> str:
+        self._version = self._version or self.ms.latest_version()
+        return self._version
+
+    def endpoint_sets(self) -> list[EndpointSet]:
+        records = self.ms.endpoints([], self.tenant)
+        snapshot, created = self.snapshots.save(self.instance, self.tenant, self.version(), records)
+        self.snapshot_id = snapshot.id
+        log.info("%s snapshot %s", "saved new" if created else "data unchanged; reusing", snapshot.id)
+        return snapshot.endpoint_sets()
 
 
-def run_sync(settings: Settings, selection: Selection, api: SdwanApi, ms_factory, store: StateStore,
+class SnapshotSource:
+    """Use Microsoft 365 data saved earlier (no access to Microsoft needed)."""
+
+    def __init__(self, snapshot: Snapshot) -> None:
+        self.snapshot = snapshot
+        self.snapshot_id = snapshot.id
+
+    @property
+    def label(self) -> str:
+        return f"saved snapshot {self.snapshot.id} (fetched {self.snapshot.meta.get('fetchedAt')})"
+
+    def version(self) -> str:
+        return self.snapshot.version
+
+    def endpoint_sets(self) -> list[EndpointSet]:
+        return self.snapshot.endpoint_sets()
+
+
+def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_factory, store: StateStore,
              dry_run: bool = False, force: bool = False) -> SyncResult:
     result = SyncResult()
     state = store.load()
     client_request_id = state.get("client_request_id") or str(uuid.uuid4())
-    ms: Ms365Client = ms_factory(client_request_id)
+    source = source_factory(client_request_id)
 
-    version = ms.latest_version()
+    version = source.version()
+    log.info("data source: %s", source.label)
     log.info("Microsoft 365 %s version: %s (last applied: %s)",
              settings.ms365_instance, version, state.get("ms365_version", "none"))
     log.info("selection mode: %s", selection.mode)
@@ -171,12 +216,13 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, ms_factory
     need_fetch = (
         force
         or state.get("ms365_version") != version
+        or (bool(source.snapshot_id) and state.get("snapshot_id") != source.snapshot_id)
         or state.get("selection_signature") != signature
         or existing_prefixes != state.get("prefixes")
         or existing_urls != state.get("urls", [])
     )
     if need_fetch:
-        sets = fetch_endpoint_sets(settings, ms, selection)
+        sets = source.endpoint_sets()
         selected = apply_selection(selection, sets)
         prefixes, urls, skipped = selected.prefixes, selected.urls, selected.skipped_urls
         log.info("selected %d IPv4 prefixes and %d URLs (%d URLs skipped as unsupported)",
@@ -186,6 +232,7 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, ms_factory
     else:
         prefixes, urls, skipped = list(state["prefixes"]), list(state.get("urls", [])), list(state.get("skipped_urls", []))
     result.prefixes, result.urls, result.skipped_urls = prefixes, urls, skipped
+    result.version, result.snapshot_id = version, source.snapshot_id or state.get("snapshot_id", "")
     if not prefixes and not urls:
         raise SdwanError("the selection produced no IPv4 prefixes and no URLs; refusing to continue")
 
@@ -254,29 +301,46 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, ms_factory
     if settings.restrict_to_target_sites:
         site_uuids = sorted(api.site_uuids({str(t.get("site-id")) for t in targets}).values())
 
-    tp_payload = traffic_policy_payload(
-        settings.traffic_policy_name, settings.service_vpns, prefix_id, app_list_id, site_uuids,
-        settings.nat_fallback, settings.dia_interfaces)
     existing_tp = api.find_parcel("application-priority", app_profile, "traffic-policy",
                                   settings.traffic_policy_name)
-    ensure_managed(existing_tp, "traffic policy", settings.traffic_policy_name, settings.adopt_existing)
+    if settings.traffic_policy_mode == "existing":
+        if existing_tp is None:
+            raise SdwanError(
+                f"traffic policy {settings.traffic_policy_name!r} was not found in policy group "
+                f"{settings.policy_group!r}; collect the information again and choose a policy")
+        own = ms365_sequences(prefix_id, app_list_id, site_uuids, settings.nat_fallback, settings.dia_interfaces)
+        try:
+            tp_payload = merge_into_existing(existing_tp["payload"], own)
+        except ValueError as exc:
+            raise SdwanError(str(exc)) from exc
+        verb = "add MS365 rules to"
+        # The operator's own rules are theirs to deploy; only ours decide whether we deploy.
+        deployed_policy = {"name": settings.traffic_policy_name, "sequences": own}
+    else:
+        tp_payload = traffic_policy_payload(
+            settings.traffic_policy_name, settings.service_vpns, prefix_id, app_list_id, site_uuids,
+            settings.nat_fallback, settings.dia_interfaces)
+        ensure_managed(existing_tp, "traffic policy", settings.traffic_policy_name, settings.adopt_existing)
+        verb = "update"
+        deployed_policy = tp_payload
     if existing_tp is None:
         deploy_changes.append(f"create traffic-policy {settings.traffic_policy_name}")
         if not dry_run:
             api.create_parcel("application-priority", app_profile, "traffic-policy", tp_payload)
     elif not payload_matches(existing_tp["payload"], tp_payload):
-        deploy_changes.append(f"update traffic-policy {settings.traffic_policy_name}")
+        deploy_changes.append(f"{verb} traffic-policy {settings.traffic_policy_name}")
         if not dry_run:
             api.update_parcel("application-priority", app_profile, "traffic-policy",
                               existing_tp["parcelId"], tp_payload)
 
     result.changes = info_changes + deploy_changes
-    current = fingerprint(prefixes, tp_payload, target_ids)
+    current = fingerprint(prefixes, deployed_policy, target_ids)
     need_deploy = force or bool(deploy_changes) or state.get("deployed_fingerprint") != current
     stale = [t.get("host-name") for t in targets if str(t.get("policyGroupUpToDate")).lower() == "false"]
 
     recorded = dict(
         state, client_request_id=client_request_id, last_checked=_now(), ms365_version=version,
+        snapshot_id=source.snapshot_id or state.get("snapshot_id", ""),
         selection_signature=signature, prefixes=prefixes, urls=urls, skipped_urls=skipped,
         custom_app_id=custom_app_id)
     if not need_deploy:
