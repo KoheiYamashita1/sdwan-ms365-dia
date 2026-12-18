@@ -8,6 +8,7 @@ so a failed preview or deploy is retried on the next run.
 Objects owned by this tool (all carry MANAGED_DESCRIPTION, except the custom
 application, which is tracked by id in the state file):
   data-prefix       MS365 IPv4 prefixes
+  data-ipv6-prefix  MS365 IPv6 prefixes (only when the selection has IPv6 on)
   custom application  MS365 URLs (name ends in -Custom), plus an app-list parcel
   traffic-policy    NAT DIA rules for the prefix list and the app list
                     (TRAFFIC_POLICY_MODE=existing: only this tool's rules, identified by
@@ -32,8 +33,10 @@ from .policy import (
     ADD_TO_DIRECTIONS,
     MANAGED_DESCRIPTION,
     app_list_payload,
+    data_ipv6_prefix_payload,
     data_prefix_payload,
     merge_into_existing,
+    ipv6_prefixes_from_payload,
     ms365_sequences,
     payload_matches,
     policy_direction,
@@ -72,6 +75,7 @@ class SyncResult:
     changes: list[str] = field(default_factory=list)
     task_id: str = ""
     prefixes: list[str] = field(default_factory=list)
+    ipv6_prefixes: list[str] = field(default_factory=list)
     urls: list[str] = field(default_factory=list)
     skipped_urls: list[str] = field(default_factory=list)
     version: str = ""
@@ -152,9 +156,13 @@ def check_traffic_policy(settings: Settings, existing_tp: dict | None) -> None:
 
 
 def deploy_plan(settings: Settings, group_id: str, targets: list[dict], site_uuids: list[str],
-                prefixes: list[str], urls: list[str]) -> dict:
-    """Where and what this run deploys; a pending deploy is only retried for the same plan."""
-    return {
+                prefixes: list[str], urls: list[str], ipv6_prefixes: list[str] | None = None) -> dict:
+    """Where and what this run deploys; a pending deploy is only retried for the same plan.
+
+    IPv6 keys are only present when IPv6 prefixes are deployed, so a plan recorded
+    before IPv6 support still compares equal.
+    """
+    plan = {
         "manager": settings.vmanage_url,
         "policy_group": group_id,
         "devices": sorted(t["id"] for t in targets),
@@ -170,17 +178,23 @@ def deploy_plan(settings: Settings, group_id: str, targets: list[dict], site_uui
             "objects": [settings.prefix_list_name, settings.app_list_name, settings.custom_app_full_name],
         },
     }
+    if ipv6_prefixes:
+        plan["ipv6_prefixes"] = sorted(ipv6_prefixes)
+        plan["policy"]["objects"].append(settings.ipv6_prefix_list_name)
+    return plan
 
 
 def plan_differences(old: dict, new: dict) -> list[str]:
     labels = {"manager": "SD-WAN Manager", "policy_group": "policy group", "devices": "target devices",
               "sites": "target sites",
-              "prefixes": "IPv4 prefixes", "urls": "URLs", "policy": "traffic policy settings"}
+              "prefixes": "IPv4 prefixes", "ipv6_prefixes": "IPv6 prefixes", "urls": "URLs", "policy": "traffic policy settings"}
     return [label for key, label in labels.items() if old.get(key) != new.get(key)]
 
 
 class LiveSource:
     """Ask Microsoft now and save what was fetched as a snapshot."""
+
+    includes_ipv6 = True
 
     def __init__(self, ms: Ms365Client, snapshots: SnapshotStore, instance: str, tenant: str) -> None:
         self.ms, self.snapshots, self.instance, self.tenant = ms, snapshots, instance, tenant
@@ -209,6 +223,7 @@ class SnapshotSource:
     def __init__(self, snapshot: Snapshot) -> None:
         self.snapshot = snapshot
         self.snapshot_id = snapshot.id
+        self.includes_ipv6 = snapshot.includes_ipv6
 
     @property
     def label(self) -> str:
@@ -232,7 +247,11 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
     log.info("data source: %s", source.label)
     log.info("Microsoft 365 %s version: %s (last applied: %s)",
              settings.ms365_instance, version, state.get("ms365_version", "none"))
-    log.info("selection mode: %s", selection.mode)
+    log.info("selection mode: %s%s", selection.mode, " (with IPv6)" if selection.ipv6 else "")
+    if selection.ipv6 and not source.includes_ipv6:
+        raise SdwanError(
+            f"{source.label} was fetched without IPv6 prefixes (before IPv6 support); fetch Microsoft 365 "
+            "data again, or turn IPv6 off in the selection")
 
     group = api.find_policy_group(settings.policy_group)
     group_id = group["id"]
@@ -247,6 +266,14 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
     existing_prefix = api.find_parcel("policy-object", object_profile, "data-prefix", settings.prefix_list_name)
     ensure_managed(existing_prefix, "data-prefix list", settings.prefix_list_name, settings.adopt_existing)
     existing_prefixes = prefixes_from_payload(existing_prefix["payload"]) if existing_prefix else []
+
+    existing_ipv6_prefix = None
+    if selection.ipv6:
+        existing_ipv6_prefix = api.find_parcel("policy-object", object_profile, "data-ipv6-prefix",
+                                               settings.ipv6_prefix_list_name)
+        ensure_managed(existing_ipv6_prefix, "data-ipv6-prefix list", settings.ipv6_prefix_list_name,
+                       settings.adopt_existing)
+    existing_ipv6 = ipv6_prefixes_from_payload(existing_ipv6_prefix["payload"]) if existing_ipv6_prefix else []
 
     existing_app = existing_app_list = None
     if selection.wants_urls:
@@ -272,24 +299,30 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
         or (bool(source.snapshot_id) and state.get("snapshot_id") != source.snapshot_id)
         or state.get("selection_signature") != signature
         or existing_prefixes != state.get("prefixes")
+        or existing_ipv6 != state.get("ipv6_prefixes", [])
         or existing_urls != state.get("urls", [])
     )
     if need_fetch:
         sets = source.endpoint_sets()
         selected = apply_selection(selection, sets)
         prefixes, urls, skipped = selected.prefixes, selected.urls, selected.skipped_urls
+        ipv6_prefixes = selected.ipv6_prefixes
         log.info("selected %d IPv4 prefixes and %d URLs (%d URLs skipped as unsupported)",
                  len(prefixes), len(urls), len(skipped))
+        if selection.ipv6:
+            log.info("selected %d IPv6 prefixes", len(ipv6_prefixes))
         for url in skipped:
             log.info("  skipped unsupported URL: %s", url)
     else:
         prefixes, urls, skipped = list(state["prefixes"]), list(state.get("urls", [])), list(state.get("skipped_urls", []))
+        ipv6_prefixes = list(state.get("ipv6_prefixes", []))
     result.prefixes, result.urls, result.skipped_urls = prefixes, urls, skipped
+    result.ipv6_prefixes = ipv6_prefixes
     result.version, result.snapshot_id = version, source.snapshot_id or state.get("snapshot_id", "")
-    if not prefixes and not urls:
-        raise SdwanError("the selection produced no IPv4 prefixes and no URLs; refusing to continue")
+    if not prefixes and not urls and not ipv6_prefixes:
+        raise SdwanError("the selection produced no IP prefixes and no URLs; refusing to continue")
 
-    plan = deploy_plan(settings, group_id, targets, site_uuids, prefixes, urls)
+    plan = deploy_plan(settings, group_id, targets, site_uuids, prefixes, urls, ipv6_prefixes)
     pending = state.get("pending_deploy")
     if pending:
         differences = plan_differences(pending.get("plan", {}), plan)
@@ -339,6 +372,35 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
                     api.update_parcel("policy-object", object_profile, "data-prefix", prefix_id, prefix_payload)
     elif existing_prefix is not None:
         log.info("IP prefixes are not selected; data-prefix %s is left unused", settings.prefix_list_name)
+
+    # --- data-ipv6-prefix ----------------------------------------------------------------
+    ipv6_prefix_id: str | None = None
+    if ipv6_prefixes:
+        ipv6_payload = data_ipv6_prefix_payload(settings.ipv6_prefix_list_name, ipv6_prefixes)
+        if existing_ipv6_prefix is None:
+            deploy_changes.append(
+                f"create data-ipv6-prefix {settings.ipv6_prefix_list_name} ({len(ipv6_prefixes)} prefixes)")
+            if dry_run:
+                ipv6_prefix_id = PLACEHOLDER_ID
+            else:
+                before_deploy_write(deploy_changes[-1])
+                ipv6_prefix_id = api.create_parcel("policy-object", object_profile, "data-ipv6-prefix", ipv6_payload)
+        else:
+            ipv6_prefix_id = existing_ipv6_prefix["parcelId"]
+            if not payload_matches(existing_ipv6_prefix["payload"], ipv6_payload):
+                added = sorted(set(ipv6_prefixes) - set(existing_ipv6))
+                removed = sorted(set(existing_ipv6) - set(ipv6_prefixes))
+                deploy_changes.append(
+                    f"update data-ipv6-prefix {settings.ipv6_prefix_list_name} (+{len(added)} -{len(removed)})")
+                _log_diff("IPv6 prefixes", added, removed)
+                if not dry_run:
+                    before_deploy_write(deploy_changes[-1])
+                    api.update_parcel("policy-object", object_profile, "data-ipv6-prefix", ipv6_prefix_id,
+                                      ipv6_payload)
+    elif existing_ipv6_prefix is not None:
+        log.info("no IPv6 prefixes are selected; data-ipv6-prefix %s is left unused", settings.ipv6_prefix_list_name)
+    elif state.get("ipv6_prefixes"):
+        log.info("IPv6 is not selected; data-ipv6-prefix %s is left unused", settings.ipv6_prefix_list_name)
 
     # --- custom application (URLs) and its application list ------------------------------
     app_list_id: str | None = None
@@ -410,7 +472,8 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
 
     # --- traffic policy ------------------------------------------------------------------
     if settings.traffic_policy_mode == "existing":
-        own = ms365_sequences(prefix_id, app_list_id, site_uuids, settings.nat_fallback, settings.dia_interfaces)
+        own = ms365_sequences(prefix_id, app_list_id, site_uuids, settings.nat_fallback, settings.dia_interfaces,
+                              ipv6_prefix_id)
         tp_payload = merge_into_existing(existing_tp["payload"], own)
         verb = "add MS365 rules to"
         # The operator's own rules are theirs to deploy; only ours decide whether we deploy.
@@ -418,7 +481,7 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
     else:
         tp_payload = traffic_policy_payload(
             settings.traffic_policy_name, settings.service_vpns, prefix_id, app_list_id, site_uuids,
-            settings.nat_fallback, settings.dia_interfaces)
+            settings.nat_fallback, settings.dia_interfaces, ipv6_prefix_id)
         verb = "update"
         deployed_policy = tp_payload
     if existing_tp is None:
@@ -434,14 +497,15 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
                               existing_tp["parcelId"], tp_payload)
 
     result.changes = info_changes + deploy_changes
-    current = fingerprint(prefixes, deployed_policy, target_ids)
+    current = fingerprint(prefixes + ipv6_prefixes, deployed_policy, target_ids)
     need_deploy = force or bool(deploy_changes) or bool(pending) or state.get("deployed_fingerprint") != current
     stale = [t.get("host-name") for t in targets if str(t.get("policyGroupUpToDate")).lower() == "false"]
 
     recorded = dict(
         state, client_request_id=client_request_id, last_checked=_now(), ms365_version=version,
         snapshot_id=source.snapshot_id or state.get("snapshot_id", ""),
-        selection_signature=signature, prefixes=prefixes, urls=urls, skipped_urls=skipped,
+        selection_signature=signature, prefixes=prefixes, ipv6_prefixes=ipv6_prefixes, urls=urls,
+        skipped_urls=skipped,
         custom_app_id=custom_app_id)
     if not need_deploy:
         if stale:

@@ -1,11 +1,14 @@
 """What to take from Microsoft's data: everything, or chosen parts per app.
 
 Selection modes
-  all     every IPv4 prefix and every URL Microsoft publishes
+  all     every IP prefix and every URL Microsoft publishes
   subset  only the endpoint sets ticked for IPs (`ip_set_ids`) and for URLs
           (`url_set_ids`); an endpoint set is one app (service area) in one
           category, so each app can be switched on or off for IPs and URLs
   filter  the older .env behaviour: IPs only, by category and service area
+
+IPv6 prefixes are taken from the same endpoint sets as IPv4 only when `ipv6`
+is on (off by default, so existing setups keep their IPv4-only objects).
 
 The web UI edits the selection file; the CLI reads it. Without a selection
 file the settings from .env apply (filter mode, IPs only).
@@ -20,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .config import Settings
-from .ms365 import EndpointSet, collapse_ipv4
+from .ms365 import EndpointSet, collapse_ipv4, collapse_ipv6
 
 MODES = ("all", "subset", "filter")
 SELECTION_VERSION = 1
@@ -50,6 +53,7 @@ class Selection:
     known_set_ids: list[int] = field(default_factory=list)
     extra_prefixes: list[str] = field(default_factory=list)
     extra_urls: list[str] = field(default_factory=list)
+    ipv6: bool = False
     # filter mode only (from .env)
     categories: list[str] = field(default_factory=list)
     service_areas: list[str] = field(default_factory=list)
@@ -57,6 +61,8 @@ class Selection:
     def validate(self) -> None:
         if self.mode not in MODES:
             raise SelectionError(f"mode must be one of {', '.join(MODES)}")
+        if not isinstance(self.ipv6, bool):
+            raise SelectionError("ipv6 must be true or false")
         for name in ("ip_set_ids", "url_set_ids", "known_set_ids"):
             values = getattr(self, name)
             if not all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in values):
@@ -66,8 +72,8 @@ class Selection:
                 network = ipaddress.ip_network(value, strict=False)
             except ValueError as exc:
                 raise SelectionError(f"invalid extra prefix: {value!r}") from exc
-            if network.version != 4:
-                raise SelectionError(f"extra prefixes accept IPv4 only: {value}")
+            if network.version == 6 and not self.ipv6:
+                raise SelectionError(f"turn IPv6 on to add an IPv6 extra prefix: {value}")
         for value in self.extra_urls:
             if not url_is_supported(value):
                 raise SelectionError(f"unsupported extra URL: {value!r}")
@@ -81,12 +87,15 @@ class Selection:
             "known_set_ids": sorted(set(self.known_set_ids)),
             "extra_prefixes": list(self.extra_prefixes),
             "extra_urls": list(self.extra_urls),
+            "ipv6": self.ipv6,
         }
 
     def signature(self) -> dict:
         """Everything that changes what is fetched or selected; compared with the last run."""
         data = self.to_json()
         data.pop("known_set_ids")
+        if not self.ipv6:  # keeps the signature of selections saved before IPv6 support
+            data.pop("ipv6")
         if self.mode == "all":  # per-app ticks are remembered but have no effect
             data["ip_set_ids"] = data["url_set_ids"] = []
         if self.mode == "filter":
@@ -114,6 +123,7 @@ class Selection:
             known_set_ids=list(data.get("known_set_ids", [])),
             extra_prefixes=strings("extra_prefixes"),
             extra_urls=strings("extra_urls"),
+            ipv6=data.get("ipv6", False),
         )
         selection.validate()
         return selection
@@ -128,6 +138,7 @@ def default_selection(settings: Settings) -> Selection:
     selection = Selection(
         mode="filter",
         extra_prefixes=list(settings.extra_prefixes),
+        ipv6=settings.include_ipv6,
         categories=list(settings.ms365_categories),
         service_areas=list(settings.ms365_service_areas),
     )
@@ -161,6 +172,7 @@ class Selected:
     prefixes: list[str]
     urls: list[str]
     skipped_urls: list[str]
+    ipv6_prefixes: list[str] = field(default_factory=list)
 
 
 def _ordered_unique(values: list[str]) -> list[str]:
@@ -185,10 +197,13 @@ def apply_selection(selection: Selection, sets: list[EndpointSet]) -> Selected:
         ]
         url_sets = []
 
-    prefixes = collapse_ipv4([ip for s in ip_sets for ip in s.ips] + selection.extra_prefixes)
+    extra_v4 = [p for p in selection.extra_prefixes if ipaddress.ip_network(p, strict=False).version == 4]
+    extra_v6 = [p for p in selection.extra_prefixes if ipaddress.ip_network(p, strict=False).version == 6]
+    prefixes = collapse_ipv4([ip for s in ip_sets for ip in s.ips] + extra_v4)
+    ipv6_prefixes = collapse_ipv6([ip for s in ip_sets for ip in s.ipv6] + extra_v6) if selection.ipv6 else []
 
     candidates = [u for s in url_sets for u in s.urls] + selection.extra_urls
     urls, skipped = [], []
     for url in _ordered_unique(candidates):
         (urls if url_is_supported(url) else skipped).append(url)
-    return Selected(prefixes=prefixes, urls=urls, skipped_urls=skipped)
+    return Selected(prefixes=prefixes, urls=urls, skipped_urls=skipped, ipv6_prefixes=ipv6_prefixes)

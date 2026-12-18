@@ -202,6 +202,7 @@ class Settings:
     target_devices: list[str]
     service_vpns: list[str]
     prefix_list_name: str
+    ipv6_prefix_list_name: str
     custom_app_name: str
     app_list_name: str
     adopt_existing: bool
@@ -215,6 +216,7 @@ class Settings:
     ms365_service_areas: list[str]
     ms365_tenant: str
     extra_prefixes: list[str]
+    include_ipv6: bool
     state_file: Path
     selection_file: Path
     web_host: str
@@ -257,6 +259,11 @@ def load_settings(env: dict[str, str]) -> Settings:
     traffic_policy_name = env.get("TRAFFIC_POLICY_NAME", "").strip() or "MS365_DIA"
     if not OBJECT_NAME_RE.match(prefix_list_name):
         raise ConfigError("PREFIX_LIST_NAME must be 1-32 characters without spaces or &<>!\"")
+    ipv6_prefix_list_name = env.get("IPV6_PREFIX_LIST_NAME", "").strip() or "MS365_DIA_IPV6"
+    if not OBJECT_NAME_RE.match(ipv6_prefix_list_name):
+        raise ConfigError("IPV6_PREFIX_LIST_NAME must be 1-32 characters without spaces or &<>!\"")
+    if ipv6_prefix_list_name == prefix_list_name:
+        raise ConfigError("IPV6_PREFIX_LIST_NAME must differ from PREFIX_LIST_NAME")
     # An existing policy keeps whatever name it was given; only names this tool creates are checked.
     if mode == "dedicated" and not OBJECT_NAME_RE.match(traffic_policy_name):
         raise ConfigError("TRAFFIC_POLICY_NAME must be 1-32 characters without spaces or &<>!\"")
@@ -284,6 +291,7 @@ def load_settings(env: dict[str, str]) -> Settings:
         target_devices=split_list(env["TARGET_DEVICES"]),
         service_vpns=split_list(env.get("SERVICE_VPNS")),
         prefix_list_name=prefix_list_name,
+        ipv6_prefix_list_name=ipv6_prefix_list_name,
         custom_app_name=custom_app_name,
         app_list_name=app_list_name,
         adopt_existing=_bool(env, "ADOPT_EXISTING", False),
@@ -297,6 +305,7 @@ def load_settings(env: dict[str, str]) -> Settings:
         ms365_service_areas=service_areas,
         ms365_tenant=env.get("MS365_TENANT", "").strip(),
         extra_prefixes=split_list(env.get("EXTRA_PREFIXES")),
+        include_ipv6=_bool(env, "INCLUDE_IPV6", False),
         state_file=web.state_file,
         selection_file=web.selection_file,
         web_host=web.host,

@@ -4,8 +4,9 @@ The NAT DIA rules live in an Application Priority & SLA "traffic-policy"
 parcel: either a dedicated one this tool owns (direction `service`), or an
 existing policy chosen by the operator (direction `service` or `all`), where
 they are added in front of the existing rules. One rule matches the MS365
-destination data prefix and another the MS365 custom-application list
-(optionally both limited to the target sites). Both use the NAT VPN action, so
+IPv4 destination data prefix, one the MS365 custom-application list, and one
+(when IPv6 is selected) the MS365 IPv6 destination data prefix (optionally all
+limited to the target sites). Both use the NAT VPN action, so
 SD-WAN Manager renders them into the centralized data policy as `nat use-vpn 0`.
 """
 
@@ -18,11 +19,14 @@ import json
 MANAGED_DESCRIPTION = "Managed by sdwan-ms365-dia. Manual edits are overwritten."
 SEQUENCE_ID = 1
 URL_SEQUENCE_ID = 11
+IPV6_SEQUENCE_ID = 21
 COUNTER_NAME = "ms365_dia"
 URL_COUNTER_NAME = "ms365_dia_urls"
+IPV6_COUNTER_NAME = "ms365_dia_ipv6"
 SEQUENCE_NAME = "ms365-dia"
 URL_SEQUENCE_NAME = "ms365-dia-urls"
-OWN_SEQUENCE_NAMES = (SEQUENCE_NAME, URL_SEQUENCE_NAME)
+IPV6_SEQUENCE_NAME = "ms365-dia-ipv6"
+OWN_SEQUENCE_NAMES = (SEQUENCE_NAME, URL_SEQUENCE_NAME, IPV6_SEQUENCE_NAME)
 ADD_TO_DIRECTIONS = ("service", "all")
 
 
@@ -43,12 +47,34 @@ def data_prefix_payload(name: str, prefixes: list[str]) -> dict:
     return {"name": name, "description": MANAGED_DESCRIPTION, "data": {"entries": entries}}
 
 
+def data_ipv6_prefix_payload(name: str, prefixes: list[str]) -> dict:
+    if not prefixes:
+        raise ValueError("refusing to build an empty data-ipv6-prefix list")
+    entries = []
+    for prefix in prefixes:
+        network = ipaddress.IPv6Network(prefix)
+        entries.append({
+            "ipv6Address": _global(str(network.network_address)),
+            "ipv6PrefixLength": _global(network.prefixlen),
+        })
+    return {"name": name, "description": MANAGED_DESCRIPTION, "data": {"entries": entries}}
+
+
 def prefixes_from_payload(payload: dict) -> list[str]:
     networks = []
     for entry in payload.get("data", {}).get("entries", []):
         address = entry["ipv4Address"]["value"]
         length = entry["ipv4PrefixLength"]["value"]
         networks.append(ipaddress.IPv4Network(f"{address}/{length}", strict=False))
+    return [str(n) for n in sorted(set(networks))]
+
+
+def ipv6_prefixes_from_payload(payload: dict) -> list[str]:
+    networks = []
+    for entry in payload.get("data", {}).get("entries", []):
+        address = entry["ipv6Address"]["value"]
+        length = entry["ipv6PrefixLength"]["value"]
+        networks.append(ipaddress.IPv6Network(f"{address}/{length}", strict=False))
     return [str(n) for n in sorted(set(networks))]
 
 
@@ -68,9 +94,10 @@ def _nat_action(nat_fallback: bool, dia_interfaces: list[str]) -> dict:
 
 
 def ms365_sequences(prefix_parcel_id: str | None, app_list_parcel_id: str | None, site_uuids: list[str],
-                    nat_fallback: bool, dia_interfaces: list[str]) -> list[dict]:
-    """The NAT DIA rules: destination data-prefix (MS365 IPs) and app list (MS365 URLs)."""
-    if not prefix_parcel_id and not app_list_parcel_id:
+                    nat_fallback: bool, dia_interfaces: list[str],
+                    ipv6_prefix_parcel_id: str | None = None) -> list[dict]:
+    """The NAT DIA rules: destination data-prefix (MS365 IPv4 / IPv6) and app list (MS365 URLs)."""
+    if not prefix_parcel_id and not app_list_parcel_id and not ipv6_prefix_parcel_id:
         raise ValueError("a traffic policy needs a data-prefix, an application list, or both")
     site_match = [{"hierarchyUuid": _global(sorted(site_uuids))}] if site_uuids else []
     sequences = []
@@ -92,19 +119,31 @@ def ms365_sequences(prefix_parcel_id: str | None, app_list_parcel_id: str | None
             "match": {"entries": [{"appList": {"refId": _global(app_list_parcel_id)}}] + site_match},
             "actions": [_nat_action(nat_fallback, dia_interfaces), {"count": _global(URL_COUNTER_NAME)}],
         })
+    if ipv6_prefix_parcel_id:
+        sequences.append({
+            "sequenceId": _global(IPV6_SEQUENCE_ID),
+            "sequenceName": _global(IPV6_SEQUENCE_NAME),
+            "sequenceIpType": _global("ipv6"),
+            "baseAction": _global("accept"),
+            "match": {"entries": [{"destinationDataIpv6PrefixList": {"refId": _global(ipv6_prefix_parcel_id)}}]
+                      + site_match},
+            "actions": [_nat_action(nat_fallback, dia_interfaces), {"count": _global(IPV6_COUNTER_NAME)}],
+        })
     return sequences
 
 
 def traffic_policy_payload(name: str, vpns: list[str], prefix_parcel_id: str | None,
                            app_list_parcel_id: str | None, site_uuids: list[str],
-                           nat_fallback: bool, dia_interfaces: list[str]) -> dict:
+                           nat_fallback: bool, dia_interfaces: list[str],
+                           ipv6_prefix_parcel_id: str | None = None) -> dict:
     """A dedicated traffic policy owned by this tool (direction `service`)."""
     data = {
         "dataDefaultAction": _global("accept"),
         "simpleFlow": _global(True),
         "hasCorViaSig": _global(False),
         "target": {"vpn": _global(sorted(vpns)), "direction": _global("service")},
-        "sequences": ms365_sequences(prefix_parcel_id, app_list_parcel_id, site_uuids, nat_fallback, dia_interfaces),
+        "sequences": ms365_sequences(prefix_parcel_id, app_list_parcel_id, site_uuids, nat_fallback, dia_interfaces,
+                                     ipv6_prefix_parcel_id),
     }
     return {"name": name, "description": MANAGED_DESCRIPTION, "data": data}
 

@@ -160,7 +160,8 @@ def env_default_selection(env: dict[str, str]) -> Selection:
     return Selection(mode="filter",
                      categories=split_list(env.get("MS365_CATEGORIES")) or ["Optimize", "Allow"],
                      service_areas=split_list(env.get("MS365_SERVICE_AREAS")),
-                     extra_prefixes=split_list(env.get("EXTRA_PREFIXES")))
+                     extra_prefixes=split_list(env.get("EXTRA_PREFIXES")),
+                     ipv6=_env_flag(env, "INCLUDE_IPV6", False))
 
 
 def filter_to_subset(selection: Selection, sets: list[EndpointSet]) -> Selection:
@@ -169,15 +170,16 @@ def filter_to_subset(selection: Selection, sets: list[EndpointSet]) -> Selection
         return selection
     areas = set(selection.service_areas)
     ids = [s.id for s in sets
-           if s.ips and s.category in selection.categories and (not areas or s.service_area in areas)]
-    return Selection(mode="subset", ip_set_ids=ids, extra_prefixes=list(selection.extra_prefixes))
+           if (s.ips or s.ipv6) and s.category in selection.categories and (not areas or s.service_area in areas)]
+    return Selection(mode="subset", ip_set_ids=ids, extra_prefixes=list(selection.extra_prefixes),
+                     ipv6=selection.ipv6)
 
 
 def set_to_json(item: EndpointSet) -> dict:
     return {
         "id": item.id, "serviceArea": item.service_area, "appName": item.app_name, "category": item.category,
         "required": item.required, "expressRoute": item.express_route, "tcpPorts": item.tcp_ports,
-        "udpPorts": item.udp_ports, "notes": item.notes, "ips": list(item.ips),
+        "udpPorts": item.udp_ports, "notes": item.notes, "ips": list(item.ips), "ipv6": list(item.ipv6),
         "urls": [{"value": u, "supported": url_is_supported(u)} for u in item.urls],
     }
 
@@ -531,6 +533,7 @@ class Handler(BaseHTTPRequestHandler):
             "diaInterfaces": split_list(env.get("DIA_INTERFACES")),
             "names": {
                 "prefixList": env.get("PREFIX_LIST_NAME", "").strip() or "MS365_DIA_IPV4",
+                "ipv6PrefixList": env.get("IPV6_PREFIX_LIST_NAME", "").strip() or "MS365_DIA_IPV6",
                 "customApp": custom + "-Custom",
                 "appList": env.get("APP_LIST_NAME", "").strip() or "MS365DIA_urls_apps",
             },
@@ -563,13 +566,15 @@ class Handler(BaseHTTPRequestHandler):
                               "snapshotId": state.get("snapshot_id"), "lastDeployed": state.get("last_deployed")}
             result["sets"] = None
             result["selection"] = diff_lists(state.get("prefixes", []), new.prefixes,
-                                             state.get("urls", []), new.urls)
+                                             state.get("urls", []), new.urls,
+                                             state.get("ipv6_prefixes", []), new.ipv6_prefixes)
         else:
             from_meta, from_sets = self.app.snapshot_sets(from_ref)
             old = apply_selection(selection, from_sets)
             result["from"] = from_meta
             result["sets"] = diff_endpoint_sets(from_sets, to_sets)
-            result["selection"] = diff_lists(old.prefixes, new.prefixes, old.urls, new.urls)
+            result["selection"] = diff_lists(old.prefixes, new.prefixes, old.urls, new.urls,
+                                             old.ipv6_prefixes, new.ipv6_prefixes)
         return result
 
     def get_job(self, query: dict) -> dict:
@@ -718,7 +723,8 @@ class Handler(BaseHTTPRequestHandler):
         selection = Selection.from_json(body.get("selection", {}))
         _, sets = self.app.snapshot_sets(_snapshot_ref(body))
         selected = apply_selection(selection, sets)
-        return {"prefixes": selected.prefixes, "urls": selected.urls, "skippedUrls": selected.skipped_urls}
+        return {"prefixes": selected.prefixes, "ipv6Prefixes": selected.ipv6_prefixes, "urls": selected.urls,
+                "skippedUrls": selected.skipped_urls}
 
     def post_names(self, body: dict) -> dict:
         """Check names for the values on the page (saved values for anything not sent); saves nothing."""

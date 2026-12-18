@@ -41,7 +41,7 @@ class Ms365Client:
         return str(data["latest"])
 
     def endpoints(self, service_areas: Iterable[str] = (), tenant: str = "") -> list[dict]:
-        params = {"clientrequestid": self.client_request_id, "NoIPv6": "true"}
+        params = {"clientrequestid": self.client_request_id}
         areas = list(service_areas)
         if areas:
             params["ServiceAreas"] = ",".join(areas)
@@ -69,6 +69,7 @@ class EndpointSet:
     notes: str
     ips: tuple[str, ...]
     urls: tuple[str, ...]
+    ipv6: tuple[str, ...] = ()
 
     def as_dict(self) -> dict:
         return {
@@ -82,19 +83,19 @@ class EndpointSet:
             "udpPorts": self.udp_ports,
             "notes": self.notes,
             "ips": list(self.ips),
+            "ipv6": list(self.ipv6),
             "urls": list(self.urls),
         }
 
 
 def parse_endpoint_sets(records: Iterable[dict]) -> list[EndpointSet]:
-    """Turn the web service records into EndpointSets (IPv4 only), ordered by app, then id."""
+    """Turn the web service records into EndpointSets (IPv4 and IPv6 apart), ordered by app, then id."""
     sets = []
     for record in records:
-        ips = []
+        ips, ipv6 = [], []
         for value in record.get("ips", []):
             network = ipaddress.ip_network(value, strict=False)
-            if network.version == 4:
-                ips.append(str(network))
+            (ips if network.version == 4 else ipv6).append(str(network))
         service_area = str(record.get("serviceArea", ""))
         sets.append(EndpointSet(
             id=int(record["id"]),
@@ -107,16 +108,25 @@ def parse_endpoint_sets(records: Iterable[dict]) -> list[EndpointSet]:
             udp_ports=str(record.get("udpPorts", "")),
             notes=str(record.get("notes", "")),
             ips=tuple(ips),
+            ipv6=tuple(ipv6),
             urls=tuple(str(u) for u in record.get("urls", [])),
         ))
     return sorted(sets, key=lambda s: (s.app_name, s.id))
 
 
-def collapse_ipv4(values: Iterable[str]) -> list[str]:
+def _collapse(values: Iterable[str], version: int) -> list[str]:
     networks = []
     for value in values:
         network = ipaddress.ip_network(value, strict=False)
-        if network.version != 4:
-            raise ValueError(f"IPv4 only: {value}")
+        if network.version != version:
+            raise ValueError(f"IPv{version} only: {value}")
         networks.append(network)
     return [str(n) for n in ipaddress.collapse_addresses(networks)]
+
+
+def collapse_ipv4(values: Iterable[str]) -> list[str]:
+    return _collapse(values, 4)
+
+
+def collapse_ipv6(values: Iterable[str]) -> list[str]:
+    return _collapse(values, 6)

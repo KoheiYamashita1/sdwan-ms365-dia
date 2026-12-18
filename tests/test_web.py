@@ -75,6 +75,28 @@ class SelectionTest(unittest.TestCase):
             with self.assertRaises(SelectionError):
                 Selection.from_json(bad)
 
+    def test_ipv6_is_off_by_default_and_taken_from_the_same_sets_when_on(self) -> None:
+        self.assertEqual(apply_selection(Selection(mode="all"), self.sets).ipv6_prefixes, [])
+        selected = apply_selection(Selection(mode="subset", ip_set_ids=[1], ipv6=True), self.sets)
+        self.assertEqual(selected.prefixes, ["13.107.6.152/31"])
+        self.assertEqual(selected.ipv6_prefixes, ["2603:1006::/40"])
+        self.assertEqual(apply_selection(Selection(mode="subset", ip_set_ids=[2], ipv6=True), self.sets).ipv6_prefixes, [])
+
+    def test_ipv6_extra_prefixes_need_ipv6_on(self) -> None:
+        selection = Selection.from_json({"mode": "subset", "ipv6": True,
+                                         "extra_prefixes": ["2001:db8::1", "198.51.100.0/24"]})
+        selected = apply_selection(selection, self.sets)
+        self.assertEqual((selected.prefixes, selected.ipv6_prefixes), (["198.51.100.0/24"], ["2001:db8::1/128"]))
+        with self.assertRaisesRegex(SelectionError, "IPv6"):
+            Selection.from_json({"mode": "subset", "extra_prefixes": ["2001:db8::/32"]})
+        with self.assertRaises(SelectionError):
+            Selection.from_json({"mode": "subset", "ipv6": "yes"})
+
+    def test_signature_is_unchanged_while_ipv6_is_off(self) -> None:
+        self.assertNotIn("ipv6", Selection(mode="all").signature())
+        self.assertNotEqual(Selection(mode="all").signature(), Selection(mode="all", ipv6=True).signature())
+        self.assertTrue(Selection.from_json(Selection(mode="all", ipv6=True).to_json()).ipv6)
+
     def test_signature_ignores_known_ids_and_ids_in_all_mode(self) -> None:
         a = Selection(mode="subset", ip_set_ids=[1], known_set_ids=[1])
         b = Selection(mode="subset", ip_set_ids=[1], known_set_ids=[1, 2])
@@ -402,6 +424,15 @@ class SelectionApiTest(WebTestBase):
         self.assertEqual(self.post("/api/settings", {"selection": selection, "snapshot": old.id})[0], 200)
         saved = load_selection_at(self.app.options.selection_file, Selection())
         self.assertEqual((saved.ip_set_ids, saved.known_set_ids), ([1, 4], [1, 2, 3]))
+
+    def test_preview_lists_ipv6_prefixes_when_ipv6_is_on(self) -> None:
+        self.save_snapshot()
+        status, result = self.post("/api/preview", {"selection": {"mode": "subset", "ip_set_ids": [1], "ipv6": True}})
+        self.assertEqual(status, 200)
+        self.assertEqual(result["ipv6Prefixes"], ["2603:1006::/40"])
+        status, data = self.get("/api/catalog")
+        self.assertEqual(next(s for s in data["sets"] if s["id"] == 1)["ipv6"], ["2603:1006::/40"])
+        self.assertTrue(data["snapshot"]["includesIpv6"])
 
     def test_invalid_input_is_400_and_not_saved(self) -> None:
         self.save_snapshot()

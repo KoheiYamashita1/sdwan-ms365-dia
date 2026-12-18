@@ -23,6 +23,7 @@
         h("td", { class: "num" }, String(s.apps)),
         h("td", { class: "num" }, String(s.sets)),
         h("td", { class: "num" }, String(s.ipv4)),
+        h("td", { class: "num", title: s.includesIpv6 ? "" : "IPv6 に対応する前に取得したデータです" }, App.ipv6Count(s)),
         h("td", { class: "num" }, String(s.urls)),
         h("td", {}, h("div", { class: "chips" },
           i === 0 ? badge("最新", "info") : null,
@@ -35,14 +36,14 @@
     $("list").replaceChildren(list.length
       ? h("div", { class: "table-wrap" }, h("table", {},
           h("thead", {}, h("tr", {}, h("th", {}, "取得日時"), h("th", {}, "最終確認"), h("th", {}, "バージョン"), h("th", {}, "インスタンス"),
-            h("th", { class: "num" }, "アプリ"), h("th", { class: "num" }, "セット"), h("th", { class: "num" }, "IPv4"),
+            h("th", { class: "num" }, "アプリ"), h("th", { class: "num" }, "セット"), h("th", { class: "num" }, "IPv4"), h("th", { class: "num" }, "IPv6"),
             h("th", { class: "num" }, "URL"), h("th", {}, "状態"), h("th", {}, ""))),
           h("tbody", {}, ...rows)))
       : h("div", { class: "empty" }, "まだ取得していません。上の「Microsoft から取得」を押してください。"));
     $("stats").replaceChildren(
       stat("保存済み", `${list.length} 件`, `インスタンス: ${data.instance}`),
       stat("最新の取得", latest ? fmtTime(latest.fetchedAt) : "—", latest ? `最終確認 ${fmtTime(latest.lastCheckedAt)}` : "", true),
-      stat("最新バージョン", latest ? latest.version : "—", latest ? `IPv4 ${latest.ipv4} 件 ／ URL ${latest.urls} 件` : "", true),
+      stat("最新バージョン", latest ? latest.version : "—", latest ? `IPv4 ${latest.ipv4} 件 ／ IPv6 ${App.ipv6Count(latest)} 件 ／ URL ${latest.urls} 件` : "", true),
       stat("適用中", applied.version || "—", applied.lastDeployed ? `デプロイ ${fmtTime(applied.lastDeployed)}` : "まだデプロイしていません", true));
   }
 

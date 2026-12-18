@@ -20,7 +20,7 @@
 
   function sourceCard(snapshots, applied) {
     const pick = h("select", {}, ...snapshots.map((s) =>
-      h("option", { value: s.id }, `${fmtTime(s.fetchedAt)} ｜ ${s.version} ｜ IPv4 ${s.ipv4} / URL ${s.urls}${s.id === applied.snapshotId ? " ｜ 適用中" : ""}`)));
+      h("option", { value: s.id }, `${fmtTime(s.fetchedAt)} ｜ ${s.version} ｜ IPv4 ${s.ipv4} / IPv6 ${App.ipv6Count(s)} / URL ${s.urls}${s.id === applied.snapshotId ? " ｜ 適用中" : ""}`)));
     const diffLink = h("a", { class: "btn", href: "#" }, "適用中との差分を見る");
     const options = [
       ["latest", "最新の保存済みデータ", snapshots.length ? `${fmtTime(snapshots[0].fetchedAt)} 取得 ／ ${snapshots[0].version}` : "保存済みのデータがありません", !snapshots.length],

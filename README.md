@@ -2,7 +2,7 @@
 
 Cisco Catalyst SD-WAN の **Policy Group（UX 2.0）** 向けに、Microsoft 365 宛ての通信をローカルでインターネットブレイクアウト（NAT DIA）させるための同期スクリプトです。
 
-- Microsoft 365 IP Address and URL web service から IPv4 プレフィックスを取得し、SD-WAN Manager の policy-object に data-prefix として作成・更新します。
+- Microsoft 365 IP Address and URL web service から IPv4 / IPv6 プレフィックスを取得し、SD-WAN Manager の policy-object に data-prefix（IPv4）と data-ipv6-prefix（IPv6）として作成・更新します。IPv6 を取り込むかどうかは選べます（既定は IPv4 のみ）。
 - URL（FQDN）は SD-WAN のカスタムアプリケーション（名前は必ず `-Custom` で終わる）と app-list として作成・更新します。
 - 宛先が data-prefix または app-list に一致したら NAT VPN（`nat use-vpn 0`）を行うルールを、既存の Policy Group の Application Priority & SLA プロファイルに入れます。入れ方は専用の traffic policy（方向 `service`）を作るか、既存の traffic policy の先頭に追加するかのどちらかです。
 - Web UI で、vManage からの情報収集、MS365 データの取得と保存（日時管理・一覧・差分）、適用先と取り込む範囲の選択、今すぐ実行、定期実行の登録ができます。
@@ -46,14 +46,14 @@ python3 -m ms365_dia --web      # http://127.0.0.1:8765/ を開く（.env が空
 <img src="docs/images/web-ms365.png" alt="MS365 取得・一覧ページ: 保存済みのデータの一覧と、最新・適用中の表示" width="900">
 
 - 「Microsoft から取得」で IP・URL を取得し、この PC の `state/snapshots/` に日時付きで保存します。前回と同じ内容なら新しいデータは作らず、最終確認日時だけを更新します。
-- 一覧には取得日時・最終確認・バージョン・アプリ / セット / IPv4 / URL の件数が並び、「最新」と「適用中」（前回デプロイに使ったデータ）に印が付きます。各行から差分ページへ移れます。
+- 一覧には取得日時・最終確認・バージョン・アプリ / セット / IPv4 / IPv6 / URL の件数が並び、「最新」と「適用中」（前回デプロイに使ったデータ）に印が付きます。各行から差分ページへ移れます。
 
 #### 3. 差分
 
 <img src="docs/images/web-diff.png" alt="差分ページ: 今の選択でデプロイした場合に増減する URL と、Microsoft 公開データ全体のエンドポイントセットごとの違い" width="900">
 
 - 比較元と比較先を選びます。比較元には「適用中（前回デプロイした内容）」も選べます。
-- 今の選択でデプロイした場合の差: 今の取り込み範囲を両方のデータに当てはめ、デプロイで増える / 減る IPv4 プレフィックスと URL を緑 / 赤で出します。
+- 今の選択でデプロイした場合の差: 今の取り込み範囲を両方のデータに当てはめ、デプロイで増える / 減る IPv4 / IPv6 プレフィックスと URL を緑 / 赤で出します。
 - Microsoft 公開データ全体の差: 選択に関係なく、アプリとエンドポイントセットごとに、追加・削除・IP / URL・区分の変更を出します。新しいエンドポイントセットが増えていれば、「一部だけ取り込む」では自動で入らないことを知らせます。
 
 #### 4. 設定適用
@@ -71,8 +71,9 @@ python3 -m ms365_dia --web      # http://127.0.0.1:8765/ を開く（.env が空
 **② 取り込む範囲**: 「すべて取り込む」か「一部だけ取り込む」かを選びます。
 
 - 「一部だけ」では、サービスエリア（Exchange Online、Microsoft Teams など）と区分（Optimize / Allow / Default）ごとに、**IP と URL を別々に ON/OFF** できます。各行の「表示」で、中身のプレフィックスや URL を確認できます。
-- 取り込めない URL（途中にワイルドカードがあるもの）は、その旨を行ごとに表示します。追加のプレフィックスや URL も書き足せます。
-- 画面下には、今の選択で入る IPv4 と URL の件数の見込みがいつも表示されます。
+- 取り込めない URL（途中にワイルドカードがあるもの）は、その旨を行ごとに表示します。追加のプレフィックス（IPv4 / IPv6）や URL も書き足せます。
+- 「IPv6 プレフィックスも取り込む」を ON にすると、IP を ON にしたアプリの IPv6 プレフィックスも入ります（アプリごとの IP の ON/OFF は IPv4 と IPv6 で共通です）。
+- 画面下には、今の選択で入る IPv4・IPv6（ON のとき）・URL の件数の見込みがいつも表示されます。
 
 **③ 保存と確認**: 「適用先と範囲を保存」「名前の重複チェック（保存しない）」「保存して試行（変更しない）」の 3 つです。
 
@@ -120,20 +121,28 @@ NAT DIA のルールを入れられるのは、方向が `service` または `al
 | 方法（`TRAFFIC_POLICY_MODE`） | 内容 |
 | --- | --- |
 | 専用ポリシーを新規作成（`dedicated`） | このツールだけが管理する Traffic Policy（方向 `service`）を作ります。中身はこのツールのルールだけで、手で変更しても次回上書きされます。 |
-| 既存のポリシーに追加（`existing`） | 選んだポリシーの先頭に、このツールのルール（シーケンス名 `ms365-dia`、`ms365-dia-urls`）を入れます。ほかのルールはそのまま残しますが、MS365 のルールが先に評価されるよう、全体の番号を 1, 11, 21, … に振り直します。このツールのルールはシーケンス名で見分けて入れ替えます。運用者が入れたルールの変更だけでは、このツールはデプロイしません。 |
+| 既存のポリシーに追加（`existing`） | 選んだポリシーの先頭に、このツールのルール（シーケンス名 `ms365-dia`、`ms365-dia-urls`、IPv6 を取り込むときは `ms365-dia-ipv6`）を入れます。ほかのルールはそのまま残しますが、MS365 のルールが先に評価されるよう、全体の番号を 1, 11, 21, … に振り直します。このツールのルールはシーケンス名で見分けて入れ替えます。運用者が入れたルールの変更だけでは、このツールはデプロイしません。 |
 
 ### 取り込む範囲
 
 | 取り込み方 | 内容 |
 | --- | --- |
-| すべて取り込む | Microsoft が公開する IPv4 プレフィックスと URL をすべて対象にします。新しいアプリが増えても自動で入ります。 |
+| すべて取り込む | Microsoft が公開する IPv4 プレフィックス（IPv6 を ON にしたときは IPv6 プレフィックスも）と URL をすべて対象にします。新しいアプリが増えても自動で入ります。 |
 | 一部だけ取り込む | Microsoft の「サービスエリア名」（Exchange Online、SharePoint Online and OneDrive for Business、Microsoft Teams、Microsoft 365 Common and Office Online）ごと、さらにその中の区分（Optimize / Allow / Default）ごとに、IP と URL を別々に ON/OFF します。プレフィックス 1 行ごとではなく、アプリ単位です。 |
 
 - 選択は `SELECTION_FILE`（既定 `config/selection.json`）に保存され、**CLI と定期実行も同じ選択を使います**。選択はエンドポイントセットの ID で保存されるので、どの日のデータを使っても同じ意味になります。
 - 「一部だけ」で選んだあと、Microsoft に新しいアプリ（エンドポイントセット）が追加されると、画面で「新規」と表示されます。選んでいないものは自動では入りません。
 - Microsoft がエンドポイントセットを IP なしで公開しているもの（Default の多く）は、URL だけを選べます。
 - SD-WAN のカスタムアプリケーションは、先頭だけのワイルドカード（`*.example.com`）を受け付けます。`autodiscover.*.onmicrosoft.com` のように途中にワイルドカードがある URL は取り込めないので、除外してログに出します。
-- 画面で選ぶ前（保存済みの選択がないとき）は、`.env` の `MS365_CATEGORIES` / `MS365_SERVICE_AREAS` で IP だけを選びます。
+- 画面で選ぶ前（保存済みの選択がないとき）は、`.env` の `MS365_CATEGORIES` / `MS365_SERVICE_AREAS` で IP だけを選びます。IPv6 も入れるときは `INCLUDE_IPV6=true` にします。
+
+### IPv6
+
+- MS365 のデータは、IPv4 と IPv6 をいつも両方取得して保存します。IPv6 を使うかどうかは取り込む範囲の設定（画面の「IPv6 プレフィックスも取り込む」、保存前は `INCLUDE_IPV6`）で決めます。既定は OFF で、OFF のあいだは vManage に書き込む内容は IPv4 だけのときと変わりません。
+- ON にすると、IPv6 プレフィックスを IPv4 とは別の data-ipv6-prefix（`IPV6_PREFIX_LIST_NAME`、既定 `MS365_DIA_IPV6`）に入れ、宛先がそれに一致したら NAT VPN を行うルール（シーケンス名 `ms365-dia-ipv6`、`sequenceIpType` は `ipv6`）を追加します。
+- IPv6 に対応する前の版で保存したデータは、IPv6 を除いて取得したものです（一覧の IPv6 が「—」）。IPv6 を ON にしてこのデータでデプロイしようとすると、何も書き込まずに止まります。取得し直してください。
+- OFF に戻すと IPv6 のルールは外れますが、data-ipv6-prefix は残ります（使われないだけです）。
+- 対象ルータで IPv6 の NAT DIA（NAT66）が使えること、トランスポート側に IPv6 のインターネット接続があることが前提です。IPv6 のルールは実機では未検証です。
 
 ### カスタムアプリの名前
 
@@ -239,6 +248,7 @@ python3 -m ms365_dia --web   # 画面で接続情報・適用先・取り込む�
 | `SERVICE_VPNS` | 専用時 ○ | | 専用ポリシーの対象サービス VPN 名（例 `Corporate_Users`） |
 | `RESTRICT_TO_TARGET_SITES` | | `true` | ルールを対象ルータのサイトだけに限定（Sites マッチ） |
 | `PREFIX_LIST_NAME` | | `MS365_DIA_IPV4` | 作成する data-prefix 名 |
+| `IPV6_PREFIX_LIST_NAME` | | `MS365_DIA_IPV6` | IPv6 を取り込むときに作成する data-ipv6-prefix 名 |
 | `TRAFFIC_POLICY_NAME` | | `MS365_DIA` | 専用ポリシーの名前、または追加先の既存ポリシーの名前 |
 | `CUSTOM_APP_NAME` | | `MS365DIA-urls` | URL 用カスタムアプリの名前（末尾に `-Custom` が付く） |
 | `APP_LIST_NAME` | | `MS365DIA_urls_apps` | カスタムアプリを入れる app-list 名 |
@@ -251,7 +261,8 @@ python3 -m ms365_dia --web   # 画面で接続情報・適用先・取り込む�
 | `MS365_CATEGORIES` | | `Optimize,Allow` | 選択を保存するまでの IP の選び方。`Default` を足すこともできる |
 | `MS365_SERVICE_AREAS` | | すべて | 同上。`Common,Exchange,SharePoint,MicrosoftTeams`（旧名 `Skype` も可） |
 | `MS365_TENANT` | | | テナント名（任意） |
-| `EXTRA_PREFIXES` | | | 一緒に入れる IPv4 プレフィックス |
+| `EXTRA_PREFIXES` | | | 一緒に入れるプレフィックス（IPv6 は `INCLUDE_IPV6=true` のときだけ） |
+| `INCLUDE_IPV6` | | `false` | 選択を保存するまでの設定。`true` で IPv6 プレフィックスも取り込む |
 | `STATE_FILE` | | `state/ms365_dia_state.json` | 前回の状態。同じフォルダに保存した MS365 データ（`snapshots/`）、実行の記録、収集した vManage の情報も置きます |
 | `OUTPUT_DIR` | | | preview の差分を保存するディレクトリ（空なら保存しない） |
 | `DEPLOY_TIMEOUT` | | `1200` | デプロイ完了を待つ秒数 |
@@ -288,20 +299,20 @@ Web UI の「定期実行」から登録するのが簡単です（macOS: `~/Lib
 
 - **vSmart のポリシーは全サイト共通です。** 共用の Policy Group を一部のルータにだけデプロイしても、vSmart には Policy Group 全体の最新の内容が反映されます。そのため、Policy Group にほかの未デプロイの変更があると、それも一緒に出ます。初回は `--dry-run` のあと、`OUTPUT_DIR` に保存される preview の差分（特に vSmart 側）を確認してください。
 - `RESTRICT_TO_TARGET_SITES=true` にすると、MS365 のルールは対象ルータのサイトにだけ適用されます（`data_service_..._SITE_<id>`）。
-- IP は IPv4 のみです。IPv6 は扱いません。
+- IPv6 は取り込む範囲で ON にしたときだけ扱います（[IPv6](#ipv6) を参照）。
 - Microsoft が IP を公開しているのは Optimize と Allow だけです。Default（および IP を持たないエンドポイントセット）は URL だけが公開されているので、IP では DIA に載りません。URL を取り込むと載ります。
 - URL 一致はアプリ識別（SD-AVC）に依存するため、通信が識別されるまでの間は一致しない場合があります（実機では未検証）。宛先 IP で一致する IP リストのほうが確実なので、IP が公開されているアプリは IP と URL の両方を入れるのを基本にしてください。
-- このツールが管理するのは、`PREFIX_LIST_NAME`、`CUSTOM_APP_NAME`、`APP_LIST_NAME` と、専用ポリシーなら `TRAFFIC_POLICY_NAME`、既存ポリシーに追加する場合はその中のシーケンス `ms365-dia` / `ms365-dia-urls` だけです。手動で編集しても次回の実行で上書きされます。
+- このツールが管理するのは、`PREFIX_LIST_NAME`、`IPV6_PREFIX_LIST_NAME`、`CUSTOM_APP_NAME`、`APP_LIST_NAME` と、専用ポリシーなら `TRAFFIC_POLICY_NAME`、既存ポリシーに追加する場合はその中のシーケンス `ms365-dia` / `ms365-dia-urls` / `ms365-dia-ipv6` だけです。手動で編集しても次回の実行で上書きされます。
 - 既存ポリシーに追加する方式から専用ポリシーに切り替える（またはその逆の）場合、前の場所に残ったルールやポリシーは自動では消しません。画面に警告が出るので、vManage で外してください。
-- 選択の結果が IP も URL も 0 件になったときは、空で更新せずにエラーで止まります。
+- 選択の結果が IP（IPv4 / IPv6）も URL も 0 件になったときは、空で更新せずにエラーで止まります。
 - URL を選ばなくなった場合、traffic policy から URL のルールは外れますが、カスタムアプリと app-list は残ります（使われないだけです）。
 - カスタムアプリの作成が SD-AVC の反映待ちで時間切れになり、アプリ ID も分からないまま終わった場合、次回は「名前と URL が送った内容と完全に一致するアプリ」を自分のものとして扱います。その間に他の人がまったく同じ名前・URL のアプリを作っていた場合は区別できません（作成タスク ID との照合は今後の改善事項です）。
 
 ## 元に戻す
 
 1. 定期実行を止める。
-2. SD-WAN Manager で、Application Priority プロファイルから `TRAFFIC_POLICY_NAME` の traffic policy を削除し（既存ポリシーに追加した場合は、その中のシーケンス `ms365-dia` / `ms365-dia-urls` を削除し）、Policy Group を対象ルータにデプロイする。
-3. 不要なら policy-object から `PREFIX_LIST_NAME` の data-prefix と `APP_LIST_NAME` の app-list を、vManage の Custom Applications から `CUSTOM_APP_NAME-Custom` を削除する。
+2. SD-WAN Manager で、Application Priority プロファイルから `TRAFFIC_POLICY_NAME` の traffic policy を削除し（既存ポリシーに追加した場合は、その中のシーケンス `ms365-dia` / `ms365-dia-urls` / `ms365-dia-ipv6` を削除し）、Policy Group を対象ルータにデプロイする。
+3. 不要なら policy-object から `PREFIX_LIST_NAME` の data-prefix、`IPV6_PREFIX_LIST_NAME` の data-ipv6-prefix、`APP_LIST_NAME` の app-list を、vManage の Custom Applications から `CUSTOM_APP_NAME-Custom` を削除する。
 4. `STATE_FILE` を削除する（保存した MS365 データや実行の記録も消す場合は、そのフォルダごと削除する）。
 
 ## テスト

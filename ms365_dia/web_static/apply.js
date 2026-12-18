@@ -13,6 +13,8 @@
     ip: new Set(),
     url: new Set(),
     known: new Set(),
+    ipv6: false,
+    includesIpv6: true,
   };
   let previewTimer = null;
 
@@ -166,7 +168,24 @@
 
   function currentSelection() {
     return { mode: state.mode, ip_set_ids: [...state.ip], url_set_ids: [...state.url], known_set_ids: [...state.known],
-             extra_prefixes: lines($("extra-prefixes").value), extra_urls: lines($("extra-urls").value) };
+             extra_prefixes: lines($("extra-prefixes").value), extra_urls: lines($("extra-urls").value), ipv6: state.ipv6 };
+  }
+
+  function hasIps(item) { return item.ips.length > 0 || item.ipv6.length > 0; }
+
+  function ipLabel(item) {
+    return state.ipv6 ? `IP（IPv4 ${item.ips.length} ／ IPv6 ${item.ipv6.length}）` : `IP（${item.ips.length}）`;
+  }
+
+  function ipListText(item) {
+    if (!state.ipv6 || !item.ipv6.length) return item.ips.join("\n");
+    return [...item.ips, ...item.ipv6].join("\n");
+  }
+
+  function applyIpv6() {
+    $("ipv6-toggle").checked = state.ipv6;
+    $("ipv6-list-box").hidden = !state.ipv6;
+    $("ipv6-warn").hidden = !(state.ipv6 && !state.includesIpv6);
   }
 
   function tristate(box, ids, chosen) {
@@ -185,7 +204,7 @@
     const root = $("groups");
     root.replaceChildren();
     for (const [name, items] of [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-      const ipIds = items.filter((s) => s.ips.length).map((s) => s.id);
+      const ipIds = items.filter(hasIps).map((s) => s.id);
       const urlIds = items.filter((s) => s.urls.length).map((s) => s.id);
       const ipAll = h("input", { type: "checkbox" });
       const urlAll = h("input", { type: "checkbox" });
@@ -207,7 +226,7 @@
 
       const tbody = h("tbody");
       for (const item of items) {
-        const ipBox = h("input", { type: "checkbox", disabled: item.ips.length === 0 });
+        const ipBox = h("input", { type: "checkbox", disabled: !hasIps(item) });
         const urlBox = h("input", { type: "checkbox", disabled: item.urls.length === 0 });
         const sync = () => { ipBox.checked = state.ip.has(item.id); urlBox.checked = state.url.has(item.id); };
         ipBox.addEventListener("change", () => { (ipBox.checked ? state.ip.add(item.id) : state.ip.delete(item.id)); refresh(); schedulePreview(); });
@@ -221,8 +240,8 @@
           h("td", {}, h("span", { class: `badge ${item.category}` }, item.category), isNew ? " " : null, isNew ? badge("新規", "err") : null,
             h("div", { class: "hint" }, `ID ${item.id}${item.required ? " ・必須" : ""}${item.expressRoute ? " ・ExpressRoute" : ""}${ports ? " ・" + ports : ""}`),
             item.notes ? h("div", { class: "hint" }, item.notes) : null),
-          h("td", {}, h("label", { class: "check" }, ipBox, `IP（${item.ips.length}）`),
-            item.ips.length ? h("details", {}, h("summary", {}, "表示"), h("pre", { class: "list" }, item.ips.join("\n"))) : null),
+          h("td", {}, h("label", { class: "check" }, ipBox, ipLabel(item)),
+            hasIps(item) ? h("details", {}, h("summary", {}, "表示"), h("pre", { class: "list" }, ipListText(item))) : null),
           h("td", {}, h("label", { class: "check" }, urlBox, `URL（${item.urls.length}）`),
             item.urls.length ? h("details", {}, h("summary", {}, "表示"),
               h("pre", { class: "list" }, item.urls.map((u) => u.value + (u.supported ? "" : "  （取り込み不可）")).join("\n"))) : null,
@@ -254,10 +273,12 @@
   async function refreshPreview() {
     try {
       const result = await api("/api/preview", { selection: currentSelection(), snapshot: state.snapshot });
-      const empty = !result.prefixes.length && !result.urls.length;
-      $("summary").textContent = `IPv4 ${result.prefixes.length} 件 ／ URL ${result.urls.length} 件` +
+      const empty = !result.prefixes.length && !result.ipv6Prefixes.length && !result.urls.length;
+      $("summary").textContent = `IPv4 ${result.prefixes.length} 件 ／ ` +
+        (state.ipv6 ? `IPv6 ${result.ipv6Prefixes.length} 件 ／ ` : "") + `URL ${result.urls.length} 件` +
         (result.skippedUrls.length ? `（取り込めない URL ${result.skippedUrls.length} 件を除く）` : "") + (empty ? " — 何も選ばれていません" : "");
       $("prefix-list").textContent = result.prefixes.join("\n") || "（なし）";
+      $("ipv6-list").textContent = result.ipv6Prefixes.join("\n") || "（なし）";
       $("url-list").textContent = result.urls.join("\n") || "（なし）";
       $("skipped-list").textContent = result.skippedUrls.join("\n");
       $("skipped-box").hidden = !result.skippedUrls.length;
@@ -276,6 +297,8 @@
       state.ip = new Set(s.ip_set_ids);
       state.url = new Set(s.url_set_ids);
       state.known = new Set(s.known_set_ids);
+      state.ipv6 = Boolean(s.ipv6);
+      state.includesIpv6 = Boolean(data.snapshot.includesIpv6);
       $("extra-prefixes").value = s.extra_prefixes.join("\n");
       $("extra-urls").value = s.extra_urls.join("\n");
       $("catalog-info").textContent = `表示中のデータ: ${fmtTime(data.snapshot.fetchedAt)} 取得 ／ バージョン ${data.version} ／ エンドポイントセット ${data.sets.length} 件` +
@@ -283,6 +306,7 @@
       box.hidden = false;
       $("no-data").replaceChildren();
       applyMode();
+      applyIpv6();
       renderGroups();
       schedulePreview();
     } catch (error) {
@@ -303,7 +327,7 @@
       if (!value) return;
       state.mode = value;
       if (value === "subset" && !state.ip.size && !state.url.size) {
-        state.sets.forEach((s) => { if (s.ips.length) state.ip.add(s.id); if (s.urls.length) state.url.add(s.id); });
+        state.sets.forEach((s) => { if (hasIps(s)) state.ip.add(s.id); if (s.urls.length) state.url.add(s.id); });
         renderGroups();
       }
       applyMode();
@@ -314,12 +338,24 @@
       renderGroups();
       schedulePreview();
     };
+    const ipv6Toggle = h("input", { type: "checkbox", id: "ipv6-toggle" });
+    ipv6Toggle.addEventListener("change", () => {
+      state.ipv6 = ipv6Toggle.checked;
+      applyIpv6();
+      renderGroups();
+      schedulePreview();
+    });
     return card("取り込む範囲", { step: "2", sub: "Microsoft のアプリ名（サービスエリア）と区分ごとに、IP と URL を別々に選びます",
       right: h("label", { class: "field" }, "一覧に使うデータ", snapshotSelect) },
       h("div", { id: "no-data" }),
       h("div", { id: "what-body", hidden: true },
         h("div", { class: "actions" }, mode, h("span", { class: "hint", id: "catalog-info" })),
         h("p", { class: "hint" }, "すべて取り込む: 公開されているものを全部入れます（新しいアプリも自動で入ります）。一部だけ: 下の表で ON にしたものだけを入れます。選択はデータの版に関係なく、エンドポイントセットの ID で保存されます。"),
+        h("div", { class: "actions" },
+          h("label", { class: "check" }, ipv6Toggle, "IPv6 プレフィックスも取り込む"),
+          h("span", { class: "hint" }, "ON にすると、IP を選んだアプリの IPv6 プレフィックスを別の IPv6 用リストに入れ、IPv6 用のルールを追加します。")),
+        h("div", { id: "ipv6-warn", hidden: true },
+          notice("warn", "表示中のデータは IPv6 に対応する前に取得したもので、IPv6 プレフィックスが入っていません。IPv6 を使うときは MS365 のデータを取得し直してください。")),
         h("div", { id: "subset-box" },
           h("div", { class: "actions" },
             h("button", { class: "btn", type: "button", onclick: bulk("ip", (s) => s.ips.length, true) }, "IP をすべて ON"),
@@ -328,9 +364,10 @@
             h("button", { class: "btn", type: "button", onclick: bulk("url", () => true, false) }, "URL をすべて OFF")),
           h("div", { id: "groups" })),
         h("div", { class: "split" },
-          h("label", { class: "field" }, "追加の IPv4 プレフィックス（1 行に 1 つ）", h("textarea", { id: "extra-prefixes", rows: "3", spellcheck: "false", oninput: schedulePreview })),
+          h("label", { class: "field" }, "追加の IP プレフィックス（IPv4 / IPv6、1 行に 1 つ）", h("textarea", { id: "extra-prefixes", rows: "3", spellcheck: "false", oninput: schedulePreview })),
           h("label", { class: "field" }, "追加の URL（先頭のワイルドカードのみ可: *.example.com）", h("textarea", { id: "extra-urls", rows: "3", spellcheck: "false", oninput: schedulePreview }))),
         h("details", {}, h("summary", {}, "IPv4 プレフィックス一覧"), h("pre", { class: "list", id: "prefix-list" })),
+        h("details", { id: "ipv6-list-box", hidden: true }, h("summary", {}, "IPv6 プレフィックス一覧"), h("pre", { class: "list", id: "ipv6-list" })),
         h("details", {}, h("summary", {}, "URL 一覧"), h("pre", { class: "list", id: "url-list" })),
         h("details", { id: "skipped-box", hidden: true }, h("summary", {}, "取り込めない URL"), h("pre", { class: "list", id: "skipped-list" }))));
   }
@@ -387,7 +424,8 @@
       card("適用先", { step: "1", sub: discovery ? `vManage の情報: ${fmtTime(discovery.collectedAt)} に収集` : "",
         right: h("a", { class: "btn", href: "/setup" }, "情報を取り直す") }, h("div", { id: "where" })),
       whatCard(),
-      notice("info", "作成・更新するオブジェクト: ", h("code", {}, names.prefixList), "（IP リスト）、", h("code", {}, names.customApp),
+      notice("info", "作成・更新するオブジェクト: ", h("code", {}, names.prefixList), "（IPv4 リスト）、",
+        h("code", {}, names.ipv6PrefixList), "（IPv6 リスト。IPv6 を取り込むときだけ）、", h("code", {}, names.customApp),
         "（カスタムアプリ）、", h("code", {}, names.appList), "（アプリリスト）。カスタムアプリ名は built-in や既存のアプリと重複しないことを実行前に確認します。"),
       checkCard(),
       h("div", { class: "sticky-bar" }, h("span", { class: "summary", id: "summary" }, "—"),

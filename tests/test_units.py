@@ -11,7 +11,9 @@ from ms365_dia.config import ConfigError, load_settings, parse_env_file, write_e
 from ms365_dia.history import History
 from ms365_dia.ms365 import Ms365Client, parse_endpoint_sets
 from ms365_dia.policy import (
+    data_ipv6_prefix_payload,
     data_prefix_payload,
+    ipv6_prefixes_from_payload,
     merge_into_existing,
     ms365_sequences,
     payload_matches,
@@ -44,6 +46,8 @@ class ConfigTest(unittest.TestCase):
         self.assertFalse(s.vmanage_verify_ssl)
         self.assertEqual(s.ms365_categories, ["Optimize", "Allow"])
         self.assertTrue(s.restrict_to_target_sites)
+        self.assertFalse(s.include_ipv6)
+        self.assertEqual(s.ipv6_prefix_list_name, "MS365_DIA_IPV6")
         self.assertNotIn("not-a-real-password", repr(s))
 
     def test_missing_and_invalid(self) -> None:
@@ -57,6 +61,10 @@ class ConfigTest(unittest.TestCase):
             load_settings(dict(REQUIRED, PREFIX_LIST_NAME="has space"))
         with self.assertRaises(ConfigError):
             load_settings(dict(REQUIRED, TRAFFIC_POLICY_MODE="bogus"))
+        with self.assertRaisesRegex(ConfigError, "IPV6_PREFIX_LIST_NAME"):
+            load_settings(dict(REQUIRED, IPV6_PREFIX_LIST_NAME="MS365_DIA_IPV4"))
+        with self.assertRaisesRegex(ConfigError, "INCLUDE_IPV6"):
+            load_settings(dict(REQUIRED, INCLUDE_IPV6="maybe"))
 
     def test_existing_mode_needs_no_vpns_and_keeps_any_policy_name(self) -> None:
         env = {k: v for k, v in REQUIRED.items() if k != "SERVICE_VPNS"}
@@ -107,7 +115,7 @@ class Ms365Test(unittest.TestCase):
         self.assertEqual(client.latest_version(), "2026113000")
         client.endpoints(["Exchange"], "contoso")
         self.assertTrue(seen[0].startswith("https://endpoints.office.com/version/Worldwide?clientrequestid=cid"))
-        self.assertIn("NoIPv6=true", seen[1])
+        self.assertNotIn("NoIPv6", seen[1], "IPv6 prefixes are fetched too; the selection decides whether to use them")
         self.assertIn("ServiceAreas=Exchange", seen[1])
         self.assertIn("TenantName=contoso", seen[1])
 
@@ -129,6 +137,22 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(entry["ipv4PrefixLength"]["value"], 16)
         with self.assertRaises(ValueError):
             data_prefix_payload("L", [])
+
+    def test_ipv6_prefix_payload_round_trips(self) -> None:
+        payload = data_ipv6_prefix_payload("L6", ["2603:1006::/40", "2620:1ec:4::152/128"])
+        entry = payload["data"]["entries"][0]
+        self.assertEqual((entry["ipv6Address"]["value"], entry["ipv6PrefixLength"]["value"]), ("2603:1006::", 40))
+        self.assertEqual(ipv6_prefixes_from_payload(payload), ["2603:1006::/40", "2620:1ec:4::152/128"])
+        with self.assertRaises(ValueError):
+            data_ipv6_prefix_payload("L6", ["10.0.0.0/8"])
+
+    def test_ipv6_sequence_is_added_after_the_others(self) -> None:
+        sequences = ms365_sequences("p" * 8, "a" * 8, [], True, [], "6" * 8)
+        self.assertEqual([(q["sequenceId"]["value"], q["sequenceName"]["value"], q["sequenceIpType"]["value"])
+                          for q in sequences],
+                         [(1, "ms365-dia", "ipv4"), (11, "ms365-dia-urls", "all"), (21, "ms365-dia-ipv6", "ipv6")])
+        self.assertEqual(sequences[2]["match"]["entries"][0]["destinationDataIpv6PrefixList"]["refId"]["value"], "6" * 8)
+        self.assertEqual(ms365_sequences("p" * 8, None, [], True, []), ms365_sequences("p" * 8, None, [], True, [], None))
 
     def test_merge_puts_own_rules_first_and_replaces_old_copies(self) -> None:
         def seq(i, name):
@@ -170,6 +194,7 @@ class SnapshotTest(unittest.TestCase):
         first, created = self.store.save("Worldwide", "", "2026113000", V1)
         self.assertTrue(created)
         self.assertEqual((first.meta["sets"], first.meta["ipv4"], first.meta["urls"]), (2, 2, 2))
+        self.assertEqual((first.meta["ipv6"], first.meta["includesIpv6"]), (0, True))
         again, created = self.store.save("Worldwide", "", "2026123000", V1)
         self.assertFalse(created)
         self.assertEqual(again.id, first.id)
@@ -209,7 +234,8 @@ class SnapshotTest(unittest.TestCase):
         self.assertEqual(diff["ipv4"]["removed"], ["40.96.0.0/13"])
         self.assertEqual(diff["urls"], {"added": ["*.office.net"], "removed": ["*.sharepoint.com"]})
         self.assertEqual(diff_lists(["a"], ["a", "b"], ["x"], []),
-                         {"prefixes": {"added": ["b"], "removed": []}, "urls": {"added": [], "removed": ["x"]}})
+                         {"prefixes": {"added": ["b"], "removed": []}, "urls": {"added": [], "removed": ["x"]},
+                          "ipv6Prefixes": {"added": [], "removed": []}})
 
 
 class HistoryTest(unittest.TestCase):

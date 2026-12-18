@@ -29,12 +29,15 @@
         stat("比較元", sideLabel(data.from), data.from.applied ? "前回デプロイした内容" : data.from.id, true),
         stat("比較先", sideLabel(data.to), data.to.id, true),
         counter("IPv4（選択に適用後）", sel.prefixes),
+        counter("IPv6（選択に適用後）", sel.ipv6Prefixes),
         counter("URL（選択に適用後）", sel.urls)),
       card("今の選択でデプロイした場合の差", {
         sub: `取り込み範囲（${data.selectionMode === "all" ? "すべて" : data.selectionMode === "subset" ? "一部" : ".env の条件"}）を両方のデータに当てはめた結果の差です。デプロイで変わるのはこの部分です。` },
         h("div", { class: "split" },
           h("div", {}, h("h3", {}, `IPv4 プレフィックス（+${sel.prefixes.added.length} −${sel.prefixes.removed.length}）`),
-            changeList(sel.prefixes.added, sel.prefixes.removed)),
+            changeList(sel.prefixes.added, sel.prefixes.removed),
+            h("h3", {}, `IPv6 プレフィックス（+${sel.ipv6Prefixes.added.length} −${sel.ipv6Prefixes.removed.length}）`),
+            changeList(sel.ipv6Prefixes.added, sel.ipv6Prefixes.removed, "差分なし（IPv6 を取り込まない設定では常に空）")),
           h("div", {}, h("h3", {}, `URL（+${sel.urls.added.length} −${sel.urls.removed.length}）`),
             changeList(sel.urls.added, sel.urls.removed)))),
     ];
@@ -48,7 +51,10 @@
       parts.push(
         added.length ? notice("warn", `新しいエンドポイントセットが ${added.length} 件あります（ID ${added.map((e) => e.id).join(", ")}）。「一部だけ取り込む」で選んでいる場合、新しいセットは自動では入りません。設定適用ページで確認してください。`) : null,
         card("Microsoft 公開データ全体の差", { sub: "選択に関係なく、2 つのデータそのものの違いです（アプリ名・エンドポイントセット単位）" },
-          h("div", { class: "stats" }, counter("IPv4（公開全体）", data.sets.ipv4), counter("URL（公開全体）", data.sets.urls),
+          Boolean(data.from.includesIpv6) === Boolean(data.to.includesIpv6) ? null
+            : notice("warn", "片方のデータは IPv6 に対応する前に取得したもので、IPv6 プレフィックスが入っていません。IPv6 の差分は、取得方法の違いによるものを含みます。"),
+          h("div", { class: "stats" }, counter("IPv4（公開全体）", data.sets.ipv4), counter("IPv6（公開全体）", data.sets.ipv6),
+            counter("URL（公開全体）", data.sets.urls),
             stat("変わったセット", `${data.sets.sets.length} 件`, "追加・削除・変更")),
           byApp.size ? h("div", {}, ...[...byApp.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([app, entries]) =>
             h("div", { class: "group" },
@@ -58,7 +64,7 @@
                 h("tbody", {}, ...entries.map((e) => h("tr", {},
                   h("td", {}, h("span", { class: `badge ${e.category}` }, e.category), h("div", { class: "hint" }, `ID ${e.id}`)),
                   h("td", {}, badge(...STATUS[e.status])),
-                  h("td", {}, changeList(e.ips.added, e.ips.removed, "—")),
+                  h("td", {}, changeList([...e.ips.added, ...e.ipv6.added], [...e.ips.removed, ...e.ipv6.removed], "—")),
                   h("td", {}, changeList(e.urls.added, e.urls.removed, "—")),
                   h("td", {}, Object.keys(e.fields).length
                     ? h("div", {}, ...Object.entries(e.fields).map(([k, v]) => h("div", { class: "hint" }, `${FIELD[k] || k}: ${v.from} → ${v.to}`)))
@@ -76,7 +82,7 @@
       $("content").replaceChildren(notice("info", "まだデータがありません。", h("a", { href: "/ms365" }, "MS365 取得・一覧"), " で取得してください。"));
       return;
     }
-    const option = (s) => h("option", { value: s.id }, `${App.fmtTime(s.fetchedAt)} ｜ ${s.version} ｜ IPv4 ${s.ipv4} / URL ${s.urls}`);
+    const option = (s) => h("option", { value: s.id }, `${App.fmtTime(s.fetchedAt)} ｜ ${s.version} ｜ IPv4 ${s.ipv4} / IPv6 ${App.ipv6Count(s)} / URL ${s.urls}`);
     const from = h("select", {}, h("option", { value: "applied" }, "適用中（前回デプロイした内容）"), ...data.snapshots.map(option));
     const to = h("select", {}, ...data.snapshots.map(option));
     const ids = new Set(data.snapshots.map((s) => s.id));

@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -443,6 +444,96 @@ class UrlSyncTest(SyncTestBase):
         self.assertEqual(len(self.manager.custom_apps), 1)
 
 
+class Ipv6SyncTest(SyncTestBase):
+    """IPv6 prefixes go into their own data-ipv6-prefix list and NAT DIA rule, only when selected."""
+
+    def ipv6_parcels(self) -> list[dict]:
+        return [p for p in self.manager.parcels["policy-object"] if p["parcelType"] == "data-ipv6-prefix"]
+
+    def sequence_names(self) -> list[str]:
+        return [q["sequenceName"]["value"] for q in self.traffic_parcel()["payload"]["data"]["sequences"]]
+
+    def test_ipv6_off_writes_nothing_for_ipv6(self) -> None:
+        result = self.run_once()
+        self.assertEqual(self.ipv6_parcels(), [])
+        self.assertEqual(self.sequence_names(), ["ms365-dia"])
+        self.assertEqual(result.ipv6_prefixes, [])
+
+    def test_state_from_before_ipv6_support_needs_no_redeploy(self) -> None:
+        self.run_once()
+        state = self.store.load()
+        del state["ipv6_prefixes"]
+        self.store.save(state)
+        writes = len(self.manager.writes)
+        result = self.run_once()
+        self.assertEqual((result.changes, result.deployed), ([], False))
+        self.assertEqual(len(self.manager.writes), writes)
+
+    def test_ipv6_on_creates_the_list_and_rule(self) -> None:
+        self.settings = self.settings_with(INCLUDE_IPV6="true")
+        result = self.run_once()
+        self.assertTrue(result.deployed)
+        self.assertIn("create data-ipv6-prefix MS365_DIA_IPV6 (1 prefixes)", result.changes)
+        parcel = self.ipv6_parcels()[0]
+        entry = parcel["payload"]["data"]["entries"][0]
+        self.assertEqual((entry["ipv6Address"]["value"], entry["ipv6PrefixLength"]["value"]), ("2603:1006::", 40))
+        self.assertEqual(self.sequence_names(), ["ms365-dia", "ms365-dia-ipv6"])
+        seq = self.traffic_parcel()["payload"]["data"]["sequences"][1]
+        self.assertEqual(seq["sequenceIpType"]["value"], "ipv6")
+        self.assertEqual(seq["match"]["entries"][0]["destinationDataIpv6PrefixList"]["refId"]["value"], parcel["parcelId"])
+        self.assertEqual(seq["match"]["entries"][1]["hierarchyUuid"]["value"], [SITE_UUID])
+        self.assertTrue(seq["actions"][0]["nat"]["useVpn"]["value"])
+        self.assertEqual(self.store.load()["ipv6_prefixes"], ["2603:1006::/40"])
+        writes = len(self.manager.writes)
+        self.assertEqual(self.run_once().changes, [])
+        self.assertEqual(len(self.manager.writes), writes)
+
+    def test_turning_ipv6_on_and_off_later(self) -> None:
+        self.run_once()
+        self.settings = self.settings_with(INCLUDE_IPV6="true")
+        result = self.run_once()
+        self.assertTrue(result.deployed)
+        self.assertEqual(result.changes, ["create data-ipv6-prefix MS365_DIA_IPV6 (1 prefixes)",
+                                          "update traffic-policy MS365_DIA"])
+        self.settings = self.settings_with()
+        result = self.run_once()
+        self.assertTrue(result.deployed)
+        self.assertEqual(result.changes, ["update traffic-policy MS365_DIA"])
+        self.assertEqual(self.sequence_names(), ["ms365-dia"])
+        self.assertEqual(len(self.ipv6_parcels()), 1, "the unused list is left in place")
+
+    def test_manual_edit_of_ipv6_list_is_reverted(self) -> None:
+        self.settings = self.settings_with(INCLUDE_IPV6="true")
+        self.run_once()
+        self.ipv6_parcels()[0]["payload"]["data"]["entries"].clear()
+        result = self.run_once()
+        self.assertTrue(result.deployed)
+        self.assertEqual(result.changes, ["update data-ipv6-prefix MS365_DIA_IPV6 (+1 -0)"])
+
+    def test_foreign_ipv6_list_with_same_name_is_refused(self) -> None:
+        self.manager.parcels["policy-object"].append(
+            {"parcelId": "cccccccc-0000-0000-0000-000000000006", "parcelType": "data-ipv6-prefix",
+             "payload": {"name": "MS365_DIA_IPV6", "description": "someone else", "data": {"entries": []}}})
+        self.settings = self.settings_with(INCLUDE_IPV6="true")
+        with self.assertRaisesRegex(SdwanError, "data-ipv6-prefix"):
+            self.run_once()
+        self.assertEqual(self.manager.writes, [])
+
+    def test_snapshot_fetched_without_ipv6_is_refused_when_ipv6_is_on(self) -> None:
+        old, _ = self.snapshots.save("Worldwide", "", "2026113000", ENDPOINTS_V1)
+        meta_path = self.snapshots.dir / f"{old.id}.meta.json"
+        meta = json.loads(meta_path.read_text())
+        del meta["includesIpv6"]
+        meta_path.write_text(json.dumps(meta))
+        self.ms, self.source = OfflineMs365(), "latest"
+        self.settings = self.settings_with(INCLUDE_IPV6="true")
+        with self.assertRaisesRegex(SdwanError, "without IPv6"):
+            self.run_once()
+        self.assertEqual(self.manager.writes, [])
+        self.settings = self.settings_with()
+        self.assertTrue(self.run_once().deployed, "IPv4-only runs still use the old snapshot")
+
+
 class OfflineMs365:
     """Stands in for Microsoft when the PC cannot reach it."""
 
@@ -538,6 +629,13 @@ class ExistingPolicyTest(SyncTestBase):
         self.assertEqual(self.layout(), [(1, "ms365-dia"), (11, "ms365-dia-urls"), (21, "voice"), (31, "video")])
         self.run_once(Selection(mode="subset", ip_set_ids=[1]))
         self.assertEqual(self.layout(), [(1, "ms365-dia"), (11, "voice"), (21, "video")])
+
+    def test_ipv6_rule_is_one_of_ours(self) -> None:
+        self.run_once(Selection(mode="all", ipv6=True))
+        self.assertEqual(self.layout(), [(1, "ms365-dia"), (11, "ms365-dia-urls"), (21, "ms365-dia-ipv6"),
+                                         (31, "voice"), (41, "video")])
+        self.run_once(Selection(mode="all"))
+        self.assertEqual(self.layout(), [(1, "ms365-dia"), (11, "ms365-dia-urls"), (21, "voice"), (31, "video")])
 
     def test_rule_added_by_operator_later_is_kept(self) -> None:
         self.run_once()

@@ -118,7 +118,8 @@ def fetch_and_save(env: dict[str, str], trigger: str = "cli") -> tuple[Snapshot,
             instance, tenant, version, ms.endpoints([], tenant))
         run.version, run.snapshot_id = version, snapshot.id
         summary = (f"{'saved new snapshot' if created else 'data unchanged, refreshed'} {snapshot.id}: "
-                   f"{snapshot.meta['ipv4']} IPv4 prefixes, {snapshot.meta['urls']} URLs")
+                   f"{snapshot.meta['ipv4']} IPv4 prefixes, {snapshot.meta.get('ipv6', 0)} IPv6 prefixes, "
+                   f"{snapshot.meta['urls']} URLs")
         run.changes = [summary]
         log.info("Microsoft 365 %s version %s; %s", instance, version, summary)
         return snapshot, created
@@ -195,6 +196,12 @@ def check_names(settings: Settings, selection: Selection | None = None) -> list[
         prefix = api.find_parcel("policy-object", object_profile, "data-prefix", settings.prefix_list_name)
         ensure_managed(prefix, "data-prefix list", settings.prefix_list_name, settings.adopt_existing)
         report.append(f"data-prefix {settings.prefix_list_name}: " + ("exists (managed)" if prefix else "free"))
+        if selection.ipv6:
+            prefix6 = api.find_parcel("policy-object", object_profile, "data-ipv6-prefix",
+                                      settings.ipv6_prefix_list_name)
+            ensure_managed(prefix6, "data-ipv6-prefix list", settings.ipv6_prefix_list_name, settings.adopt_existing)
+            report.append(f"data-ipv6-prefix {settings.ipv6_prefix_list_name}: "
+                          + ("exists (managed)" if prefix6 else "free"))
         policy = api.find_parcel("application-priority", app_profile, "traffic-policy", settings.traffic_policy_name)
         check_traffic_policy(settings, policy)
         if settings.traffic_policy_mode == "existing":

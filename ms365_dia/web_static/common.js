@@ -100,6 +100,9 @@ const App = (() => {
     return d.toLocaleString("ja-JP", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
   }
 
+  // Snapshots saved before IPv6 support were fetched without IPv6 prefixes.
+  function ipv6Count(meta) { return meta.includesIpv6 ? String(meta.ipv6) : "—"; }
+
   function badge(text, kind) { return h("span", { class: "badge " + (kind || "") }, text); }
 
   function resultBadge(run) {
@@ -242,6 +245,6 @@ const App = (() => {
         h("td", {}, h("button", { class: "btn", type: "button", onclick: () => showLog(run.id) }, "ログ")))))));
   }
 
-  return { $, h, icon, api, toast, dialog, confirm, fmtTime, badge, resultBadge, busy, card, stat, notice,
+  return { $, h, icon, api, toast, dialog, confirm, fmtTime, ipv6Count, badge, resultBadge, busy, card, stat, notice,
            shell, refreshStatus, console: console_, showLog, historyTable, sourceLabel, KIND, TRIGGER };
 })();
