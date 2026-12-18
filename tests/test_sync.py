@@ -661,6 +661,27 @@ class ExistingPolicyTest(SyncTestBase):
         self.run_once(Selection(mode="all"))
         self.assertIn((41, "ms365-dia-ipv6"), self.layout())
 
+    def test_ipv6_off_after_renaming_the_list_still_removes_our_rule(self) -> None:
+        self.run_once(Selection(mode="all", ipv6=True))
+        self.settings = self.settings_with(TRAFFIC_POLICY_MODE="existing", TRAFFIC_POLICY_NAME="Corp_Policy",
+                                           IPV6_PREFIX_LIST_NAME="Renamed_IPv6")
+        result = self.run_once(Selection(mode="all"))
+        self.assertTrue(result.deployed)
+        self.assertNotIn("ms365-dia-ipv6", [name for _, name in self.layout()])
+
+    def test_unclear_ipv6_rule_after_renaming_stops_before_writing(self) -> None:
+        self.run_once(Selection(mode="all", ipv6=True))
+        state = self.store.load()
+        del state["ipv6_prefix_list"]  # as recorded before the list id was kept
+        self.store.save(state)
+        self.manager.writes.clear()
+        self.settings = self.settings_with(TRAFFIC_POLICY_MODE="existing", TRAFFIC_POLICY_NAME="Corp_Policy",
+                                           IPV6_PREFIX_LIST_NAME="Renamed_IPv6")
+        with self.assertRaisesRegex(SdwanError, "earlier settings"):
+            self.run_once(Selection(mode="all"))
+        self.assertEqual(self.manager.writes, [])
+        self.assertEqual(self.store.load(), state)
+
     def test_rule_added_by_operator_later_is_kept(self) -> None:
         self.run_once()
         self.policy()["data"]["sequences"].append(foreign_sequence(31, "added-later"))

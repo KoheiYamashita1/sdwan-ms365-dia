@@ -279,6 +279,15 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
                 settings.adopt_existing
                 or existing_ipv6_prefix.get("payload", {}).get("description") == MANAGED_DESCRIPTION):
             own_ipv6_list_ids.add(existing_ipv6_prefix["parcelId"])
+        # The list an earlier run used still identifies its rule if IPV6_PREFIX_LIST_NAME changed since.
+        recorded_list = state.get("ipv6_prefix_list") or {}
+        if (recorded_list.get("manager") == settings.vmanage_url and recorded_list.get("policy_group") == group_id
+                and recorded_list.get("parcel_id") not in own_ipv6_list_ids):
+            listed = next((p for p in api.parcels("policy-object", object_profile)
+                           if p.get("parcelId") == recorded_list["parcel_id"]
+                           and p.get("parcelType") == "data-ipv6-prefix"), None)
+            if listed is not None and listed.get("payload", {}).get("description") == MANAGED_DESCRIPTION:
+                own_ipv6_list_ids.add(listed["parcelId"])
     if selection.ipv6:
         ensure_managed(existing_ipv6_prefix, "data-ipv6-prefix list", settings.ipv6_prefix_list_name,
                        settings.adopt_existing)
@@ -298,13 +307,19 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
     existing_tp = api.find_parcel("application-priority", app_profile, "traffic-policy",
                                   settings.traffic_policy_name)
     check_traffic_policy(settings, existing_tp)
-    if settings.traffic_policy_mode == "existing" and selection.ipv6:
+    if settings.traffic_policy_mode == "existing":
         foreign = foreign_reserved_sequences(existing_tp["payload"], own_ipv6_list_ids)
-        if foreign:
+        if foreign and selection.ipv6:
             raise SdwanError(
                 f"traffic policy {settings.traffic_policy_name!r} already has a rule named "
                 f"{', '.join(sorted(set(foreign)))} that this tool did not add; rename that rule in SD-WAN Manager "
                 "before turning IPv6 on")
+        if foreign and state.get("ipv6_prefixes"):
+            raise SdwanError(
+                f"traffic policy {settings.traffic_policy_name!r} has a rule named {', '.join(sorted(set(foreign)))} "
+                "that may be this tool's IPv6 rule from an earlier run, but it no longer matches a data-ipv6-prefix "
+                "list this tool manages (IPV6_PREFIX_LIST_NAME or the policy group changed?). Nothing was written. "
+                "Turn IPv6 off with the earlier settings first, or remove that rule in SD-WAN Manager")
     site_uuids: list[str] = []
     if settings.restrict_to_target_sites:
         site_uuids = sorted(api.site_uuids({str(t.get("site-id")) for t in targets}).values())
@@ -419,6 +434,10 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
         log.info("no IPv6 prefixes are selected; data-ipv6-prefix %s is left unused", settings.ipv6_prefix_list_name)
     elif state.get("ipv6_prefixes"):
         log.info("IPv6 is not selected; data-ipv6-prefix %s is left unused", settings.ipv6_prefix_list_name)
+
+    if ipv6_prefix_id and not dry_run:
+        state["ipv6_prefix_list"] = {"manager": settings.vmanage_url, "policy_group": group_id,
+                                     "parcel_id": ipv6_prefix_id, "name": settings.ipv6_prefix_list_name}
 
     # --- custom application (URLs) and its application list ------------------------------
     app_list_id: str | None = None
