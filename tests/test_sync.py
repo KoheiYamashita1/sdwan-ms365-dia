@@ -637,6 +637,30 @@ class ExistingPolicyTest(SyncTestBase):
         self.run_once(Selection(mode="all"))
         self.assertEqual(self.layout(), [(1, "ms365-dia"), (11, "ms365-dia-urls"), (21, "voice"), (31, "video")])
 
+    def test_operator_rule_named_like_the_ipv6_rule_is_not_ours(self) -> None:
+        theirs = foreign_sequence(21, "ms365-dia-ipv6")
+        self.policy()["data"]["sequences"].append(theirs)
+        self.run_once(Selection(mode="all"))
+        kept = [q for q in self.policy()["data"]["sequences"] if q["sequenceName"]["value"] == "ms365-dia-ipv6"]
+        self.assertEqual([q["match"] for q in kept], [theirs["match"]])
+
+    def test_ipv6_on_with_an_operator_rule_of_the_same_name_stops_before_writing(self) -> None:
+        self.policy()["data"]["sequences"].append(foreign_sequence(21, "ms365-dia-ipv6"))
+        with self.assertRaisesRegex(SdwanError, "ms365-dia-ipv6"):
+            self.run_once(Selection(mode="all", ipv6=True))
+        self.assertEqual(self.manager.writes, [])
+
+    def test_ipv6_rule_matching_a_list_we_do_not_manage_is_not_ours(self) -> None:
+        self.manager.parcels["policy-object"].append(
+            {"parcelId": "cccccccc-0000-0000-0000-000000000006", "parcelType": "data-ipv6-prefix",
+             "payload": {"name": "MS365_DIA_IPV6", "description": "someone else", "data": {"entries": []}}})
+        theirs = foreign_sequence(21, "ms365-dia-ipv6")
+        theirs["match"] = {"entries": [{"destinationDataIpv6PrefixList": {
+            "refId": {"optionType": "global", "value": "cccccccc-0000-0000-0000-000000000006"}}}]}
+        self.policy()["data"]["sequences"].append(theirs)
+        self.run_once(Selection(mode="all"))
+        self.assertIn((41, "ms365-dia-ipv6"), self.layout())
+
     def test_rule_added_by_operator_later_is_kept(self) -> None:
         self.run_once()
         self.policy()["data"]["sequences"].append(foreign_sequence(31, "added-later"))

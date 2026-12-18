@@ -25,14 +25,16 @@
   function render(data) {
     const sel = data.selection;
     const parts = [
+      ...data.warnings.map((text) => notice(data.deployable ? "warn" : "err", text)),
       h("div", { class: "stats" },
         stat("比較元", sideLabel(data.from), data.from.applied ? "前回デプロイした内容" : data.from.id, true),
         stat("比較先", sideLabel(data.to), data.to.id, true),
         counter("IPv4（選択に適用後）", sel.prefixes),
         counter("IPv6（選択に適用後）", sel.ipv6Prefixes),
         counter("URL（選択に適用後）", sel.urls)),
-      card("今の選択でデプロイした場合の差", {
-        sub: `取り込み範囲（${data.selectionMode === "all" ? "すべて" : data.selectionMode === "subset" ? "一部" : ".env の条件"}）を両方のデータに当てはめた結果の差です。デプロイで変わるのはこの部分です。` },
+      card(data.deployable ? "今の選択でデプロイした場合の差" : "参考: 今の選択を当てはめた差（このデータではデプロイできません）", {
+        sub: `取り込み範囲（${data.selectionMode === "all" ? "すべて" : data.selectionMode === "subset" ? "一部" : ".env の条件"}）を両方のデータに当てはめた結果の差です。` +
+          (data.deployable ? "デプロイで変わるのはこの部分です。" : "IPv6 を含まないデータのため、実行しても書き込まれません。") },
         h("div", { class: "split" },
           h("div", {}, h("h3", {}, `IPv4 プレフィックス（+${sel.prefixes.added.length} −${sel.prefixes.removed.length}）`),
             changeList(sel.prefixes.added, sel.prefixes.removed),

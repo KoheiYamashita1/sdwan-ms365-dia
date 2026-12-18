@@ -152,8 +152,30 @@ def sequence_name(sequence: dict) -> str:
     return str((sequence.get("sequenceName") or {}).get("value", ""))
 
 
-def is_own_sequence(sequence: dict) -> bool:
-    return sequence_name(sequence) in OWN_SEQUENCE_NAMES
+def _ipv6_list_refs(sequence: dict) -> set[str]:
+    entries = (sequence.get("match") or {}).get("entries", [])
+    return {str(((e.get("destinationDataIpv6PrefixList") or {}).get("refId") or {}).get("value"))
+            for e in entries if "destinationDataIpv6PrefixList" in e}
+
+
+def is_own_sequence(sequence: dict, ipv6_list_ids: frozenset[str] | set[str] = frozenset()) -> bool:
+    """Whether a sequence in someone else's policy is one of this tool's rules.
+
+    `ms365-dia-ipv6` was not a reserved name before IPv6 support, so a sequence
+    with that name only counts as ours when it matches one of `ipv6_list_ids`
+    (data-ipv6-prefix lists this tool manages).
+    """
+    name = sequence_name(sequence)
+    if name == IPV6_SEQUENCE_NAME:
+        refs = _ipv6_list_refs(sequence)
+        return bool(refs) and refs <= set(ipv6_list_ids)
+    return name in OWN_SEQUENCE_NAMES
+
+
+def foreign_reserved_sequences(payload: dict, ipv6_list_ids: frozenset[str] | set[str] = frozenset()) -> list[str]:
+    """Sequences that carry one of this tool's rule names but are not this tool's rules."""
+    return [sequence_name(q) for q in payload.get("data", {}).get("sequences", [])
+            if sequence_name(q) in OWN_SEQUENCE_NAMES and not is_own_sequence(q, ipv6_list_ids)]
 
 
 def policy_direction(payload: dict) -> str:
@@ -165,19 +187,25 @@ def policy_vpns(payload: dict) -> list[str]:
     return list(value) if isinstance(value, list) else [str(value)]
 
 
-def merge_into_existing(existing: dict, own: list[dict]) -> dict:
+def merge_into_existing(existing: dict, own: list[dict],
+                        ipv6_list_ids: frozenset[str] | set[str] = frozenset()) -> dict:
     """Put this tool's rules first in someone else's policy and leave every other rule as it is.
 
     Data policy sequences are evaluated in sequence-number order, so the rules are
     renumbered 1, 11, 21, ... (the numbering SD-WAN Manager's UI uses). Earlier
-    copies of this tool's rules, found by sequence name, are replaced.
+    copies of this tool's rules, found by sequence name (and, for the IPv6 rule,
+    by the managed list it matches), are replaced.
     """
     if policy_direction(existing) not in ADD_TO_DIRECTIONS:
         raise ValueError(
             f"traffic policy {existing.get('name')!r} has direction {policy_direction(existing)!r}; "
             "NAT DIA rules can only be added to a policy with direction service or all")
     payload = copy.deepcopy(existing)
-    others = [q for q in payload.get("data", {}).get("sequences", []) if not is_own_sequence(q)]
+    others = [q for q in payload.get("data", {}).get("sequences", []) if not is_own_sequence(q, ipv6_list_ids)]
+    clash = sorted({sequence_name(q) for q in own} & {sequence_name(q) for q in others})
+    if clash:
+        raise ValueError(f"traffic policy {existing.get('name')!r} already has rules named {', '.join(clash)} "
+                         "that were not added by this tool")
     merged = copy.deepcopy(own) + others
     for index, sequence in enumerate(merged):
         sequence["sequenceId"] = _global(index * 10 + 1)

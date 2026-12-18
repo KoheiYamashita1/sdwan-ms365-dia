@@ -35,8 +35,9 @@ from .policy import (
     app_list_payload,
     data_ipv6_prefix_payload,
     data_prefix_payload,
-    merge_into_existing,
+    foreign_reserved_sequences,
     ipv6_prefixes_from_payload,
+    merge_into_existing,
     ms365_sequences,
     payload_matches,
     policy_direction,
@@ -267,12 +268,22 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
     ensure_managed(existing_prefix, "data-prefix list", settings.prefix_list_name, settings.adopt_existing)
     existing_prefixes = prefixes_from_payload(existing_prefix["payload"]) if existing_prefix else []
 
+    # In an existing policy the IPv6 rule is only ours if it matches our list, so look the list up
+    # even with IPv6 off.
     existing_ipv6_prefix = None
-    if selection.ipv6:
+    own_ipv6_list_ids: set[str] = set()
+    if selection.ipv6 or settings.traffic_policy_mode == "existing":
         existing_ipv6_prefix = api.find_parcel("policy-object", object_profile, "data-ipv6-prefix",
                                                settings.ipv6_prefix_list_name)
+        if existing_ipv6_prefix is not None and (
+                settings.adopt_existing
+                or existing_ipv6_prefix.get("payload", {}).get("description") == MANAGED_DESCRIPTION):
+            own_ipv6_list_ids.add(existing_ipv6_prefix["parcelId"])
+    if selection.ipv6:
         ensure_managed(existing_ipv6_prefix, "data-ipv6-prefix list", settings.ipv6_prefix_list_name,
                        settings.adopt_existing)
+    else:
+        existing_ipv6_prefix = None
     existing_ipv6 = ipv6_prefixes_from_payload(existing_ipv6_prefix["payload"]) if existing_ipv6_prefix else []
 
     existing_app = existing_app_list = None
@@ -287,6 +298,13 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
     existing_tp = api.find_parcel("application-priority", app_profile, "traffic-policy",
                                   settings.traffic_policy_name)
     check_traffic_policy(settings, existing_tp)
+    if settings.traffic_policy_mode == "existing" and selection.ipv6:
+        foreign = foreign_reserved_sequences(existing_tp["payload"], own_ipv6_list_ids)
+        if foreign:
+            raise SdwanError(
+                f"traffic policy {settings.traffic_policy_name!r} already has a rule named "
+                f"{', '.join(sorted(set(foreign)))} that this tool did not add; rename that rule in SD-WAN Manager "
+                "before turning IPv6 on")
     site_uuids: list[str] = []
     if settings.restrict_to_target_sites:
         site_uuids = sorted(api.site_uuids({str(t.get("site-id")) for t in targets}).values())
@@ -474,7 +492,9 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
     if settings.traffic_policy_mode == "existing":
         own = ms365_sequences(prefix_id, app_list_id, site_uuids, settings.nat_fallback, settings.dia_interfaces,
                               ipv6_prefix_id)
-        tp_payload = merge_into_existing(existing_tp["payload"], own)
+        if ipv6_prefix_id:
+            own_ipv6_list_ids.add(ipv6_prefix_id)
+        tp_payload = merge_into_existing(existing_tp["payload"], own, own_ipv6_list_ids)
         verb = "add MS365 rules to"
         # The operator's own rules are theirs to deploy; only ours decide whether we deploy.
         deployed_policy = {"name": settings.traffic_policy_name, "sequences": own}

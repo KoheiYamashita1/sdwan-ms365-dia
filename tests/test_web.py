@@ -458,6 +458,28 @@ class SnapshotApiTest(WebTestBase):
         self.assertEqual(len(self.get("/api/snapshots")[1]["snapshots"]), 1)
         self.assertEqual(self.post("/api/snapshots/delete", {"id": "../../.env"})[0], 400)
 
+    def test_diff_to_a_snapshot_without_ipv6_is_marked_not_deployable(self) -> None:
+        old = self.save_snapshot()
+        meta_path = self.app.snapshots.dir / f"{old.id}.meta.json"
+        meta = json.loads(meta_path.read_text())
+        del meta["includesIpv6"]
+        meta_path.write_text(json.dumps(meta))
+        new = self.save_snapshot(ENDPOINTS_V2, "2026123000")
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        (self.state_dir / "state.json").write_text(json.dumps(
+            {"prefixes": ["13.107.6.152/31"], "ipv6_prefixes": ["2603:1006::/40"], "urls": []}))
+        save_selection(self.app.options.selection_file, Selection(mode="all", ipv6=True))
+        status, diff = self.get(f"/api/diff?from=applied&to={old.id}")
+        self.assertEqual(status, 200)
+        self.assertFalse(diff["deployable"])
+        self.assertTrue(diff["warnings"])
+        status, diff = self.get(f"/api/diff?from={old.id}&to={new.id}")
+        self.assertTrue(diff["deployable"])
+        self.assertEqual(len(diff["warnings"]), 1, "the older side has no IPv6, so its IPv6 additions are not real")
+        save_selection(self.app.options.selection_file, Selection(mode="all"))
+        status, diff = self.get(f"/api/diff?from=applied&to={old.id}")
+        self.assertEqual((diff["deployable"], diff["warnings"]), (True, []))
+
     def test_diff_against_what_was_applied(self) -> None:
         self.save_snapshot(ENDPOINTS_V2, "2026123000")
         self.state_dir.mkdir(parents=True, exist_ok=True)

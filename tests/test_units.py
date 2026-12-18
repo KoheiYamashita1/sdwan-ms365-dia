@@ -14,6 +14,7 @@ from ms365_dia.policy import (
     data_ipv6_prefix_payload,
     data_prefix_payload,
     ipv6_prefixes_from_payload,
+    is_own_sequence,
     merge_into_existing,
     ms365_sequences,
     payload_matches,
@@ -145,6 +146,18 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(ipv6_prefixes_from_payload(payload), ["2603:1006::/40", "2620:1ec:4::152/128"])
         with self.assertRaises(ValueError):
             data_ipv6_prefix_payload("L6", ["10.0.0.0/8"])
+
+    def test_ipv6_rule_is_ours_only_when_it_matches_a_managed_list(self) -> None:
+        ours = ms365_sequences(None, None, [], True, [], "6" * 8)[0]
+        self.assertTrue(is_own_sequence(ours, {"6" * 8}))
+        self.assertFalse(is_own_sequence(ours))
+        self.assertFalse(is_own_sequence(ours, {"7" * 8}))
+        self.assertTrue(is_own_sequence(ms365_sequences("p" * 8, None, [], True, [])[0]))
+        existing = {"name": "P", "data": {"target": {"direction": {"optionType": "global", "value": "service"}},
+                                          "sequences": [ours]}}
+        with self.assertRaisesRegex(ValueError, "ms365-dia-ipv6"):
+            merge_into_existing(existing, [ours])
+        self.assertEqual(len(merge_into_existing(existing, [ours], {"6" * 8})["data"]["sequences"]), 1)
 
     def test_ipv6_sequence_is_added_after_the_others(self) -> None:
         sequences = ms365_sequences("p" * 8, "a" * 8, [], True, [], "6" * 8)

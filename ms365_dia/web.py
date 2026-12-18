@@ -557,7 +557,14 @@ class Handler(BaseHTTPRequestHandler):
         to_meta, to_sets = self.app.snapshot_sets(to_ref)
         selection = self.app.selection(self.app.env())
         new = apply_selection(selection, to_sets)
-        result: dict = {"to": to_meta, "selectionMode": selection.mode}
+        # A run refuses IPv6 from a snapshot saved before IPv6 support, so such a diff is for reference only.
+        deployable = not (selection.ipv6 and not to_meta.get("includesIpv6"))
+        warnings = [] if deployable else [
+            "比較先のデータは IPv6 に対応する前に取得したもので、IPv6 プレフィックスが入っていません。"
+            "IPv6 を取り込む設定では、このデータを使った実行は何も書き込まずに止まります。"
+            "下の差は参考で、実際のデプロイ予定ではありません。"]
+        result: dict = {"to": to_meta, "selectionMode": selection.mode, "ipv6": selection.ipv6,
+                        "deployable": deployable, "warnings": warnings}
         if from_ref == "applied":
             state = StateStore(self.app.options.state_file).load()
             if "prefixes" not in state:
@@ -570,6 +577,9 @@ class Handler(BaseHTTPRequestHandler):
                                              state.get("ipv6_prefixes", []), new.ipv6_prefixes)
         else:
             from_meta, from_sets = self.app.snapshot_sets(from_ref)
+            if selection.ipv6 and not from_meta.get("includesIpv6") and to_meta.get("includesIpv6"):
+                warnings.append("比較元のデータは IPv6 に対応する前に取得したもので、IPv6 プレフィックスが入っていません。"
+                                "IPv6 の「追加」は取得方法の違いによるもので、Microsoft 側の変更ではありません。")
             old = apply_selection(selection, from_sets)
             result["from"] = from_meta
             result["sets"] = diff_endpoint_sets(from_sets, to_sets)

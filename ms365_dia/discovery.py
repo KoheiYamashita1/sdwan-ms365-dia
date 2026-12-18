@@ -42,7 +42,13 @@ def _devices_of(api: SdwanApi, kind: str, group_id: str) -> list[dict]:
         return []
 
 
-def _traffic_policies(api: SdwanApi, profile_id: str) -> list[dict]:
+def _managed_ipv6_lists(api: SdwanApi, profile_id: str) -> set[str]:
+    return {item["parcelId"] for item in api.parcels("policy-object", profile_id)
+            if item.get("parcelType") == "data-ipv6-prefix"
+            and item.get("payload", {}).get("description") == MANAGED_DESCRIPTION}
+
+
+def _traffic_policies(api: SdwanApi, profile_id: str, ipv6_list_ids: set[str]) -> list[dict]:
     policies = []
     for item in api.parcels("application-priority", profile_id):
         if item.get("parcelType") != "traffic-policy":
@@ -59,8 +65,8 @@ def _traffic_policies(api: SdwanApi, profile_id: str) -> list[dict]:
             "vpns": policy_vpns(payload),
             "sequenceCount": len(sequences),
             "sequences": [{"id": (q.get("sequenceId") or {}).get("value"), "name": sequence_name(q),
-                           "own": is_own_sequence(q)} for q in sequences],
-            "hasOwnRules": any(is_own_sequence(q) for q in sequences),
+                           "own": is_own_sequence(q, ipv6_list_ids)} for q in sequences],
+            "hasOwnRules": any(is_own_sequence(q, ipv6_list_ids) for q in sequences),
             "managed": payload.get("description") == MANAGED_DESCRIPTION,
             "canAddRules": direction in ADD_TO_DIRECTIONS,
         })
@@ -112,6 +118,8 @@ def discover(api: SdwanApi) -> dict:
     for group in _rows(api.client.get("/dataservice/v1/policy-group")):
         profiles = {p.get("type"): p for p in group.get("profiles", [])}
         app_profile = profiles.get("application-priority")
+        object_profile = profiles.get("policy-object")
+        ipv6_lists = _managed_ipv6_lists(api, object_profile["id"]) if object_profile else set()
         devices = _devices_of(api, "policy-group", group["id"])
         policy_groups.append({
             "id": group["id"],
@@ -123,7 +131,7 @@ def discover(api: SdwanApi) -> dict:
                 "id": d.get("id"), "hostName": d.get("host-name"), "systemIp": d.get("deviceIP"),
                 "siteId": str(d.get("site-id", "")), "upToDate": str(d.get("policyGroupUpToDate")).lower() == "true",
             } for d in devices],
-            "trafficPolicies": _traffic_policies(api, app_profile["id"]) if app_profile else [],
+            "trafficPolicies": _traffic_policies(api, app_profile["id"], ipv6_lists) if app_profile else [],
         })
 
     membership = {}

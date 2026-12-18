@@ -21,6 +21,7 @@ from .config import (
 from .discovery import discover
 from .history import History
 from .ms365 import Ms365Client
+from .policy import MANAGED_DESCRIPTION, foreign_reserved_sequences
 from .sdwan import SdwanApi, SdwanError
 from .selection import Selection, SelectionError, load_selection
 from .snapshots import Snapshot, SnapshotStore
@@ -205,6 +206,13 @@ def check_names(settings: Settings, selection: Selection | None = None) -> list[
         policy = api.find_parcel("application-priority", app_profile, "traffic-policy", settings.traffic_policy_name)
         check_traffic_policy(settings, policy)
         if settings.traffic_policy_mode == "existing":
+            if selection.ipv6:
+                managed = prefix6 is not None and (
+                    settings.adopt_existing or prefix6.get("payload", {}).get("description") == MANAGED_DESCRIPTION)
+                foreign = foreign_reserved_sequences(policy["payload"], {prefix6["parcelId"]} if managed else set())
+                if foreign:
+                    raise SdwanError(f"traffic policy {settings.traffic_policy_name!r} already has a rule named "
+                                     f"{', '.join(sorted(set(foreign)))} that this tool did not add")
             report.append(f"traffic policy {settings.traffic_policy_name}: exists (rules are added to it)")
         else:
             report.append(f"traffic policy {settings.traffic_policy_name}: "
