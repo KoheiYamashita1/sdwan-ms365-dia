@@ -204,7 +204,8 @@ def check_names(settings: Settings, selection: Selection | None = None) -> list[
                           + ("exists (managed)" if policy else "free"))
         if selection.wants_urls:
             app = api.check_custom_app_name(settings.custom_app_full_name, settings.custom_app_name,
-                                            state.get("custom_app_id", ""), settings.adopt_existing)
+                                            state.get("custom_app_id", ""), settings.adopt_existing,
+                                            state.get("custom_app_submitted"))
             report.append(f"custom application {settings.custom_app_full_name}: "
                           + ("exists (managed)" if app else "free"))
             app_list = api.find_parcel("policy-object", object_profile, "app-list", settings.app_list_name)

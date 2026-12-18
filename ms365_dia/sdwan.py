@@ -102,12 +102,14 @@ class SdwanApi:
                 if a.get("applicationSource") != "custom" and a.get("appName")}
 
     def check_custom_app_name(self, full_name: str, base_name: str, managed_app_id: str,
-                              adopt: bool) -> dict | None:
+                              adopt: bool, submitted: dict | None = None) -> dict | None:
         """Refuse names that collide with a built-in application or an app we did not create.
 
         vManage silently accepts a custom application whose name equals a built-in
         application, which later breaks policies that reference it. Returns the
-        existing app when it is ours (or adopted), otherwise None.
+        existing app when it is ours (or adopted), otherwise None. `submitted` is a
+        create this tool sent whose app id was never seen; an app counts as ours only
+        if its name and servers are exactly what that create asked for.
         """
         builtin = self.builtin_app_names()
         for candidate in (full_name.lower(), base_name.lower()):
@@ -120,9 +122,25 @@ class SdwanApi:
             return None
         if existing.get("appId") == managed_app_id or adopt:
             return existing
+        if (submitted and submitted.get("name", "").lower() == full_name.lower()
+                and sorted(submitted.get("servers", [])) == sorted(existing.get("serverNames", []))):
+            return existing
         raise SdwanError(
             f"a custom application named {full_name!r} already exists and was not created by this "
             "tool; choose another CUSTOM_APP_NAME, or set ADOPT_EXISTING=true to take it over")
+
+    def create_custom_app(self, full_name: str, servers: list[str], timeout: int = 60,
+                          interval: float = 3.0) -> str:
+        """Send the create and return the new app id once it is listed ("" if not listed in time)."""
+        self.client.post(CUSTOM_APP, {"appName": full_name, "serverNames": servers})
+        deadline = self._clock() + timeout
+        while True:
+            app = self.find_custom_app(full_name)
+            if app and app.get("appId"):
+                return app["appId"]
+            if self._clock() >= deadline:
+                return ""
+            self._sleep(interval)
 
     def save_custom_app(self, full_name: str, servers: list[str], app_id: str | None,
                         timeout: int = 180, interval: float = 3.0) -> str:

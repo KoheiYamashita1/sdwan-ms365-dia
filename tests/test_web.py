@@ -226,6 +226,22 @@ class UnconfiguredTest(WebTestBase):
             tested.assert_not_called()
         self.assertEqual(self.env_file.read_text(encoding="utf-8"), before)
 
+    def test_connection_changed_during_the_test_is_not_overwritten(self) -> None:
+        write_env_file(self.env_file, {"VMANAGE_URL": "https://a.example.com", "VMANAGE_USERNAME": "admin",
+                                       "VMANAGE_PASSWORD": "password-a"})
+        inner = []
+
+        def slow_test(connection):
+            if connection.url == "https://a.example.com":
+                inner.append(self.post("/api/connection", {"url": "https://b.example.com", "username": "admin",
+                                                           "password": "password-b"})[0])
+            return "20.18.1"
+        with mock.patch.object(web, "test_connection", side_effect=slow_test):
+            status, data = self.post("/api/connection", {"url": "https://a.example.com", "username": "admin"})
+        self.assertEqual((status, inner), (409, [200]), data)
+        saved = parse_env_file(self.env_file)
+        self.assertEqual((saved["VMANAGE_URL"], saved["VMANAGE_PASSWORD"]), ("https://b.example.com", "password-b"))
+
     def test_failed_login_saves_nothing(self) -> None:
         with mock.patch.object(web, "test_connection", side_effect=VManageError("HTTP 401", 401, "")):
             status, data = self.post("/api/connection", {"url": "https://m.example.com", "username": "a", "password": "b"})

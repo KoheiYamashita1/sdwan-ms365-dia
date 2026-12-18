@@ -108,6 +108,10 @@ class NotReady(RuntimeError):
     """A step the request depends on has not been done yet."""
 
 
+class Conflict(RuntimeError):
+    """Someone else changed the same settings while this request was working."""
+
+
 class JobLogHandler(logging.Handler):
     def __init__(self, sink: list[str]) -> None:
         super().__init__(logging.INFO)
@@ -408,7 +412,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._error(HTTPStatus.NOT_FOUND, "not found")
         try:
             return self._json(handler(argument))
-        except (Busy, NotReady) as exc:
+        except (Busy, NotReady, Conflict) as exc:
             return self._error(HTTPStatus.CONFLICT, str(exc))
         except FileNotFoundError as exc:
             return self._error(HTTPStatus.NOT_FOUND, str(exc))
@@ -621,6 +625,7 @@ class Handler(BaseHTTPRequestHandler):
     # -- POST handlers ------------------------------------------------------------------
     def post_connection(self, body: dict) -> dict:
         env = self.app.env()
+        started_with = {k: env.get(k, "") for k in CONNECTION_KEYS + ("VMANAGE_VERIFY_SSL",)}
         url = validate_manager_url(str(body.get("url", "")))
         username = str(body.get("username", "")).strip()
         if not username or len(username) > 128:
@@ -643,7 +648,15 @@ class Handler(BaseHTTPRequestHandler):
         updates = {"VMANAGE_URL": url, "VMANAGE_USERNAME": username, "VMANAGE_VERIFY_SSL": str(verify).lower()}
         if new_password:
             updates["VMANAGE_PASSWORD"] = password
-        write_env_file(self.app.env_file, updates)
+        try:
+            with state_lock(self.app.options.state_file):
+                now = self.app.env()
+                if {k: now.get(k, "") for k in started_with} != started_with:
+                    raise Conflict("接続テストの間に、別の画面で接続情報が変更されました。"
+                                   "画面を読み込み直して、もう一度保存してください。")
+                write_env_file(self.app.env_file, updates)
+        except Busy as exc:
+            raise Busy("実行中のため保存できません。実行が終わってから保存してください。") from exc
         return {"ok": True, "managerVersion": version, "overrides": self.app.overrides()}
 
     def post_discover(self, _body: dict) -> dict:
@@ -678,10 +691,12 @@ class Handler(BaseHTTPRequestHandler):
         updates, selection = self._proposed(body)
         if not updates and selection is None:
             raise ValueError("nothing to save: send target and/or selection")
-        env_text = render_env_file(self.app.env_file, updates) if updates else None
+        if updates:
+            render_env_file(self.app.env_file, updates)
         path = self.app.options.selection_file
         try:
             with state_lock(self.app.options.state_file):
+                env_text = render_env_file(self.app.env_file, updates) if updates else None
                 previous = path.read_bytes() if path.is_file() else None
                 if selection is not None:
                     save_selection(path, selection)

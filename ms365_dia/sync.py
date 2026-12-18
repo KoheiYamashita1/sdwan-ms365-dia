@@ -151,13 +151,15 @@ def check_traffic_policy(settings: Settings, existing_tp: dict | None) -> None:
         ensure_managed(existing_tp, "traffic policy", settings.traffic_policy_name, settings.adopt_existing)
 
 
-def deploy_plan(settings: Settings, group_id: str, target_ids: list[str],
+def deploy_plan(settings: Settings, group_id: str, targets: list[dict], site_uuids: list[str],
                 prefixes: list[str], urls: list[str]) -> dict:
     """Where and what this run deploys; a pending deploy is only retried for the same plan."""
     return {
         "manager": settings.vmanage_url,
         "policy_group": group_id,
-        "devices": sorted(target_ids),
+        "devices": sorted(t["id"] for t in targets),
+        "sites": {"ids": sorted({str(t.get("site-id")) for t in targets}), "uuids": sorted(site_uuids),
+                  "restricted": settings.restrict_to_target_sites},
         "prefixes": sorted(prefixes),
         "urls": sorted(urls),
         "policy": {
@@ -172,6 +174,7 @@ def deploy_plan(settings: Settings, group_id: str, target_ids: list[str],
 
 def plan_differences(old: dict, new: dict) -> list[str]:
     labels = {"manager": "SD-WAN Manager", "policy_group": "policy group", "devices": "target devices",
+              "sites": "target sites",
               "prefixes": "IPv4 prefixes", "urls": "URLs", "policy": "traffic policy settings"}
     return [label for key, label in labels.items() if old.get(key) != new.get(key)]
 
@@ -249,7 +252,7 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
     if selection.wants_urls:
         existing_app = api.check_custom_app_name(
             settings.custom_app_full_name, settings.custom_app_name,
-            state.get("custom_app_id", ""), settings.adopt_existing)
+            state.get("custom_app_id", ""), settings.adopt_existing, state.get("custom_app_submitted"))
         existing_app_list = api.find_parcel("policy-object", object_profile, "app-list", settings.app_list_name)
         ensure_managed(existing_app_list, "application list", settings.app_list_name, settings.adopt_existing)
     existing_urls = sorted(s.lower() for s in (existing_app or {}).get("serverNames", []))
@@ -286,7 +289,7 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
     if not prefixes and not urls:
         raise SdwanError("the selection produced no IPv4 prefixes and no URLs; refusing to continue")
 
-    plan = deploy_plan(settings, group_id, target_ids, prefixes, urls)
+    plan = deploy_plan(settings, group_id, targets, site_uuids, prefixes, urls)
     pending = state.get("pending_deploy")
     if pending:
         differences = plan_differences(pending.get("plan", {}), plan)
@@ -346,12 +349,28 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
         if existing_app is None:
             info_changes.append(f"create custom application {full_name} ({len(urls)} URLs)")
             if not dry_run:
-                custom_app_id = api.save_custom_app(full_name, urls, None)
-                # Remember ownership right away so a later failure does not orphan the app.
-                state["custom_app_id"] = custom_app_id
+                # Remember the create before sending it, and the id as soon as it is listed, so a
+                # timeout or later failure does not leave an app the next run would refuse as foreign.
+                state["custom_app_submitted"] = {"name": full_name, "servers": sorted(urls), "at": _now()}
                 store.save(state)
+                custom_app_id = api.create_custom_app(full_name, urls)
+                if custom_app_id:
+                    state["custom_app_id"] = custom_app_id
+                    state.pop("custom_app_submitted")
+                    store.save(state)
+                custom_app_id = api.wait_custom_app(full_name, urls)
+                if state.pop("custom_app_submitted", None) is not None:
+                    state["custom_app_id"] = custom_app_id
+                    store.save(state)
         else:
             custom_app_id = existing_app["appId"]
+            if custom_app_id != state.get("custom_app_id") and state.get("custom_app_submitted"):
+                log.info("custom application %s matches the create sent at %s; recording it as ours",
+                         full_name, state["custom_app_submitted"].get("at"))
+                state["custom_app_id"] = custom_app_id
+                state.pop("custom_app_submitted")
+                if not dry_run:
+                    store.save(state)
             if existing_urls != urls:
                 added = sorted(set(urls) - set(existing_urls))
                 removed = sorted(set(existing_urls) - set(urls))

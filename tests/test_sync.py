@@ -7,7 +7,7 @@ from ms365_dia.sdwan import SdwanApi, SdwanError
 from ms365_dia.selection import Selection, default_selection
 from ms365_dia.snapshots import SnapshotStore
 from ms365_dia.sync import LiveSource, SnapshotSource, StateStore, run_sync
-from tests.fakes import SITE_UUID, FakeManager, FakeMs365
+from tests.fakes import DEVICE_ID, GROUP_ID, SITE_UUID, FakeManager, FakeMs365
 
 ENDPOINTS_V1 = [
     {"id": 1, "serviceArea": "Exchange", "serviceAreaDisplayName": "Exchange Online", "category": "Optimize",
@@ -171,6 +171,32 @@ class IpSyncTest(SyncTestBase):
         self.assertTrue(result.deployed)
         self.assertEqual([d["id"] for d in self.manager.deploy_bodies[-1]["devices"]], ["BR3-ID"])
         self.assertNotIn("pending_deploy", self.store.load())
+
+    def test_unfinished_deploy_stops_when_a_target_moved_to_another_site(self) -> None:
+        self.manager.deploy_status = "Failure"
+        with self.assertRaises(SdwanError):
+            self.run_once()
+        self.manager.deploy_status = "Success"
+        writes = len(self.manager.writes)
+        listing = self.manager.get("/dataservice/v1/network-hierarchy")
+        listing[1]["data"]["hierarchyId"]["siteId"] = 3
+        self.manager.get_overrides["/dataservice/v1/network-hierarchy"] = listing
+        associate = f"/dataservice/v1/policy-group/{GROUP_ID}/device/associate"
+        devices = self.manager.get(associate)
+        devices["devices"][0]["site-id"] = "3"
+        self.manager.get_overrides[associate] = devices
+        with self.assertRaisesRegex(SdwanError, "target sites"):
+            self.run_once()
+        self.assertEqual(len(self.manager.writes), writes)
+
+    def test_unfinished_deploy_recorded_by_an_older_version_stops(self) -> None:
+        self.run_once()
+        state = self.store.load()
+        state["pending_deploy"] = {"since": "2026-12-18T00:00:00+00:00", "devices": [DEVICE_ID], "changes": ["x"]}
+        self.store.save(state)
+        self.manager.up_to_date = "False"
+        with self.assertRaisesRegex(SdwanError, "Nothing was written"):
+            self.run_once()
 
     def test_unfinished_deploy_with_other_content_stops(self) -> None:
         self.manager.deploy_status = "Failure"
@@ -340,6 +366,39 @@ class UrlSyncTest(SyncTestBase):
         with self.assertRaisesRegex(SdwanError, "was not applied"):
             self.run_once(Selection(mode="all"))
         self.assertEqual(self.manager.deploy_bodies, [])
+
+    def test_run_after_a_create_that_timed_out_finishes_the_job(self) -> None:
+        self.manager.apply_delay = 50
+        self.api._clock = iter(range(0, 100000, 200)).__next__
+        with self.assertRaisesRegex(SdwanError, "was not applied"):
+            self.run_once()
+        self.assertEqual(self.store.load()["custom_app_id"], self.manager.custom_apps[0]["appId"])
+        self.assertEqual(self.manager.deploy_bodies, [])
+        self.manager.custom_apps[0]["_pending"] = 0
+        self.assertTrue(self.run_once().deployed)
+
+    def submit_create_that_is_never_listed(self) -> None:
+        find = self.api.find_custom_app
+        self.api.find_custom_app = lambda name: None
+        self.api._clock = iter(range(0, 100000, 200)).__next__
+        with self.assertRaisesRegex(SdwanError, "was not applied"):
+            self.run_once()
+        self.api.find_custom_app = find
+        self.assertNotIn("custom_app_id", self.store.load())
+        self.assertIn("custom_app_submitted", self.store.load())
+
+    def test_app_matching_the_submitted_create_is_taken_as_ours(self) -> None:
+        self.submit_create_that_is_never_listed()
+        self.assertTrue(self.run_once().deployed)
+        state = self.store.load()
+        self.assertEqual(state["custom_app_id"], self.manager.custom_apps[0]["appId"])
+        self.assertNotIn("custom_app_submitted", state)
+
+    def test_same_name_with_other_servers_is_still_foreign(self) -> None:
+        self.submit_create_that_is_never_listed()
+        self.manager.custom_apps[0]["serverNames"] = ["other.example.com"]
+        with self.assertRaisesRegex(SdwanError, "not created by this tool"):
+            self.run_once()
 
     def test_custom_app_still_processing_is_waited_for(self) -> None:
         self.run_once()
