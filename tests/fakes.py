@@ -29,6 +29,7 @@ class FakeManager:
         self.custom_apps: list[dict] = []
         self.builtin_apps = ["office365", "webex"]
         self.apply_delay = 1  # listings before a new custom app reports "Created"
+        self.get_overrides: dict[str, object] = {}
 
     def _profile(self, path: str) -> tuple[str, str] | None:
         prefix = "/dataservice/v1/feature-profile/sdwan/"
@@ -38,6 +39,8 @@ class FakeManager:
         return parts[0], parts[1]
 
     def get(self, path: str) -> object:
+        if path in self.get_overrides:
+            return copy.deepcopy(self.get_overrides[path])
         if path == "/dataservice/v1/policy-group":
             return [{"id": GROUP_ID, "name": "PG", "profiles": [
                 {"id": APP_PROFILE, "type": "application-priority"},
@@ -66,6 +69,8 @@ class FakeManager:
                 if app["_pending"] > 0:
                     app["_pending"] -= 1
                     item["sdavcStatus"] = "Processing"
+                    if app["_pending"] == 0 and app.get("_then"):
+                        app["sdavcStatus"] = app.pop("_then")
                 listing.append(item)
             return {"data": listing}
         profile = self._profile(path)

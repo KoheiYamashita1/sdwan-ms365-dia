@@ -155,10 +155,10 @@
     ].filter(Boolean));
   }
 
-  async function saveTarget() {
+  function targetBody() {
     const t = state.target;
-    await api("/api/target", { policyGroup: t.policyGroup, devices: t.devices, mode: t.mode, policyName: t.policyName,
-      serviceVpns: t.serviceVpns, restrictToSites: t.restrictToSites, natFallback: t.natFallback, diaInterfaces: t.diaInterfaces });
+    return { policyGroup: t.policyGroup, devices: t.devices, mode: t.mode, policyName: t.policyName,
+      serviceVpns: t.serviceVpns, restrictToSites: t.restrictToSites, natFallback: t.natFallback, diaInterfaces: t.diaInterfaces };
   }
 
   // ---- step 2: what --------------------------------------------------------------------
@@ -340,19 +340,22 @@
     const output = h("pre", { class: "console" });
     const status = h("div", { class: "status-line" });
     const con = App.console(output, status);
-    const saveAll = async () => {
-      if (state.discovery) await saveTarget();
-      if (state.sets.length) await api("/api/selection", { selection: currentSelection(), snapshot: state.snapshot });
+    // What the page shows now; the server checks both parts before saving either.
+    const pageValues = () => {
+      const body = { snapshot: state.snapshot };
+      if (state.discovery) body.target = targetBody();
+      if (state.sets.length) body.selection = currentSelection();
+      return body;
     };
+    const saveAll = () => api("/api/settings", pageValues());
     const save = h("button", { class: "btn primary", type: "button" }, "適用先と範囲を保存");
     save.addEventListener("click", () => busy(save, "保存しています…", async () => {
       try { await saveAll(); toast("保存しました", "ok"); App.refreshStatus(); } catch (error) { toast(error.message, "err"); }
     }));
-    const names = h("button", { class: "btn", type: "button" }, "名前の重複チェック");
+    const names = h("button", { class: "btn", type: "button" }, "名前の重複チェック（保存しない）");
     names.addEventListener("click", () => busy(names, "確認しています…", async () => {
       try {
-        await saveAll();
-        const result = await api("/api/names", {});
+        const result = await api("/api/names", pageValues());
         con.clear(); con.write(result.report); con.setStatus("名前の重複はありません。", "ok");
       } catch (error) { con.setStatus(error.message, "err"); }
     }));

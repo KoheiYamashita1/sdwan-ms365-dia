@@ -129,7 +129,45 @@ class IpSyncTest(SyncTestBase):
         self.manager.deploy_status = "Success"
         result = self.run_once()
         self.assertTrue(result.deployed)
-        self.assertEqual(result.changes, ["deploy (objects already current, last deploy not recorded)"])
+        self.assertEqual(len(result.changes), 1)
+        self.assertTrue(result.changes[0].startswith("deploy (left pending by an earlier run"), result.changes)
+        self.assertNotIn("pending_deploy", self.store.load())
+
+    def test_restored_object_whose_deploy_failed_is_deployed_next_run(self) -> None:
+        self.run_once()
+        self.object_parcel()["payload"]["data"]["entries"].pop()
+        self.manager.deploy_status = "Failure"
+        with self.assertRaises(SdwanError):
+            self.run_once()
+        self.assertIn("pending_deploy", self.store.load())
+        self.manager.deploy_status = "Success"
+        self.manager.up_to_date = "False"
+        result = self.run_once()
+        self.assertTrue(result.deployed)
+        self.assertNotIn("pending_deploy", self.store.load())
+
+    def test_changes_made_by_others_alone_are_not_deployed(self) -> None:
+        self.run_once()
+        self.manager.up_to_date = "False"
+        writes = len(self.manager.writes)
+        result = self.run_once()
+        self.assertFalse(result.deployed)
+        self.assertEqual(len(self.manager.writes), writes)
+
+    def test_unknown_site_is_refused_before_any_write(self) -> None:
+        self.manager.get_overrides["/dataservice/v1/network-hierarchy"] = []
+        with self.assertRaises(SdwanError):
+            self.run_once()
+        self.assertEqual(self.manager.writes, [])
+
+    def test_foreign_traffic_policy_is_refused_before_any_write(self) -> None:
+        self.manager.parcels["application-priority"].append({
+            "parcelId": "cccccccc-0000-0000-0000-000000000002", "parcelType": "traffic-policy",
+            "payload": {"name": "MS365_DIA", "description": "someone else", "data": {}}})
+        with self.assertRaises(SdwanError):
+            self.run_once(Selection(mode="all"))
+        self.assertEqual(self.manager.writes, [])
+        self.assertEqual(self.manager.custom_apps, [])
 
     def test_preview_error_stops_before_deploy(self) -> None:
         self.manager.preview_error = "GNGRP0012 syntax error"
@@ -244,6 +282,28 @@ class UrlSyncTest(SyncTestBase):
             "parcelId": "cccccccc-0000-0000-0000-000000000001", "parcelType": "data-prefix",
             "payload": {"name": "MS365_DIA_IPV4", "description": "someone else", "data": {"entries": []}}})
         with self.assertRaises(SdwanError):
+            self.run_once()
+
+    def test_failed_custom_app_is_reapplied_even_if_urls_match(self) -> None:
+        self.run_once()
+        self.manager.custom_apps[0]["sdavcStatus"] = "Failed"
+        result = self.run_once()
+        self.assertEqual(result.changes, ["re-apply custom application MS365DIA-urls-Custom (SD-AVC status Failed)"])
+        self.assertEqual(self.manager.custom_apps[0]["sdavcStatus"], "Successfully Updated")
+        self.assertFalse(result.deployed)
+
+    def test_custom_app_still_processing_is_waited_for(self) -> None:
+        self.run_once()
+        app = self.manager.custom_apps[0]
+        app["sdavcStatus"], app["_pending"] = "Successfully Updated", 3
+        self.assertEqual(self.run_once().changes, [])
+        self.assertEqual(app["_pending"], 0)
+
+    def test_custom_app_that_fails_while_waiting_is_an_error(self) -> None:
+        self.run_once()
+        app = self.manager.custom_apps[0]
+        app["sdavcStatus"], app["_pending"], app["_then"] = "Successfully Updated", 2, "Failed"
+        with self.assertRaisesRegex(SdwanError, "failed to apply"):
             self.run_once()
 
     def test_failure_after_creating_custom_app_still_records_ownership(self) -> None:
@@ -362,13 +422,15 @@ class ExistingPolicyTest(SyncTestBase):
     def test_tunnel_policy_is_refused(self) -> None:
         self.policy()["data"]["target"]["direction"]["value"] = "tunnel"
         with self.assertRaisesRegex(SdwanError, "direction"):
-            self.run_once()
-        self.assertFalse(any(path.endswith("/device/deploy") for _, path in self.manager.writes))
+            self.run_once(Selection(mode="all"))
+        self.assertEqual(self.manager.writes, [])
 
-    def test_missing_policy_is_refused(self) -> None:
+    def test_missing_policy_is_refused_before_any_write(self) -> None:
         self.settings = self.settings_with(TRAFFIC_POLICY_MODE="existing", TRAFFIC_POLICY_NAME="Nope")
         with self.assertRaisesRegex(SdwanError, "not found"):
-            self.run_once()
+            self.run_once(Selection(mode="all"))
+        self.assertEqual(self.manager.writes, [])
+        self.assertEqual(self.manager.custom_apps, [])
 
 
 if __name__ == "__main__":

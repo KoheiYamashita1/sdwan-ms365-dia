@@ -236,6 +236,19 @@ def validate_target(body: dict, discovery: dict) -> dict[str, str]:
     }
 
 
+def _same_manager(env: dict[str, str], url: str, username: str) -> bool:
+    """Whether the saved password belongs to this Manager URL and user."""
+    def endpoint(value: str) -> tuple[str, int]:
+        parts = urlsplit(validate_manager_url(value))
+        return (parts.hostname or "").lower(), parts.port or 443
+
+    try:
+        same_endpoint = endpoint(env.get("VMANAGE_URL", "")) == endpoint(url)
+    except (ConfigError, ValueError):
+        return False
+    return same_endpoint and env.get("VMANAGE_USERNAME", "").strip() == username
+
+
 def _snapshot_ref(body: dict) -> str:
     ref = str(body.get("snapshot") or "latest")
     if ref == "live" or not SOURCE_RE.match(ref):
@@ -440,8 +453,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._dispatch({
             "/api/connection": self.post_connection,
             "/api/discover": self.post_discover,
-            "/api/target": self.post_target,
-            "/api/selection": self.post_selection,
+            "/api/settings": self.post_settings,
             "/api/preview": self.post_preview,
             "/api/names": self.post_names,
             "/api/run": self.post_run,
@@ -614,6 +626,8 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("invalid password")
         new_password = bool(password)
         if not new_password:
+            if not _same_manager(env, url, username):
+                raise ValueError("接続先（URL・ポート）やユーザーを変える場合は、パスワードを入力してください")
             password = env.get("VMANAGE_PASSWORD", "")
             if not password:
                 raise ValueError("password is required")
@@ -641,17 +655,40 @@ class Handler(BaseHTTPRequestHandler):
         self.app.snapshots.delete(snapshot_id)
         return {"deleted": snapshot_id}
 
-    def post_target(self, body: dict) -> dict:
-        updates = validate_target(body, self.app.discovery())
-        write_env_file(self.app.env_file, updates)
-        return {"saved": True, "target": self.get_target({}), "overrides": self.app.overrides()}
+    def _proposed(self, body: dict) -> tuple[dict[str, str], Selection | None]:
+        """Validate the target and selection the page sends, without saving anything."""
+        updates: dict[str, str] = {}
+        selection = None
+        if "target" in body:
+            if not isinstance(body["target"], dict):
+                raise ValueError("target must be a JSON object")
+            updates = validate_target(body["target"], self.app.discovery())
+        if "selection" in body:
+            selection = Selection.from_json(body["selection"])
+            _, sets = self.app.snapshot_sets(_snapshot_ref(body))
+            selection.known_set_ids = [s.id for s in sets]
+        return updates, selection
 
-    def post_selection(self, body: dict) -> dict:
-        selection = Selection.from_json(body.get("selection", {}))
-        _, sets = self.app.snapshot_sets(_snapshot_ref(body))
-        selection.known_set_ids = [s.id for s in sets]
-        save_selection(self.app.options.selection_file, selection)
-        return {"saved": True}
+    def post_settings(self, body: dict) -> dict:
+        """Save the target and the selection together: both are checked before either is written."""
+        updates, selection = self._proposed(body)
+        if not updates and selection is None:
+            raise ValueError("nothing to save: send target and/or selection")
+        path = self.app.options.selection_file
+        previous = path.read_bytes() if path.is_file() else None
+        if selection is not None:
+            save_selection(path, selection)
+        try:
+            if updates:
+                write_env_file(self.app.env_file, updates)
+        except OSError:
+            if selection is not None:
+                if previous is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    path.write_bytes(previous)
+            raise
+        return {"saved": True, "target": self.get_target({}), "overrides": self.app.overrides()}
 
     def post_preview(self, body: dict) -> dict:
         selection = Selection.from_json(body.get("selection", {}))
@@ -659,8 +696,16 @@ class Handler(BaseHTTPRequestHandler):
         selected = apply_selection(selection, sets)
         return {"prefixes": selected.prefixes, "urls": selected.urls, "skippedUrls": selected.skipped_urls}
 
-    def post_names(self, _body: dict) -> dict:
-        return {"report": check_names(self._ready_settings())}
+    def post_names(self, body: dict) -> dict:
+        """Check names for the values on the page (saved values for anything not sent); saves nothing."""
+        updates, selection = self._proposed(body)
+        env = self.app.env()
+        env.update({k: v for k, v in updates.items() if k not in os.environ})
+        try:
+            settings = load_settings(env)
+        except ConfigError as exc:
+            raise NotReady(f"設定が完了していません: {exc}") from exc
+        return {"report": check_names(settings, selection)}
 
     def post_run(self, body: dict) -> dict:
         kind = body.get("kind")

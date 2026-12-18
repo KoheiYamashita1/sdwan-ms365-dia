@@ -24,7 +24,7 @@ from .ms365 import Ms365Client
 from .sdwan import SdwanApi, SdwanError
 from .selection import Selection, SelectionError, load_selection
 from .snapshots import Snapshot, SnapshotStore
-from .sync import LiveSource, SnapshotSource, StateStore, SyncResult, ensure_managed, run_sync
+from .sync import LiveSource, SnapshotSource, StateStore, SyncResult, check_traffic_policy, ensure_managed, run_sync
 from .vmanage import VManageClient, VManageError
 
 log = logging.getLogger("ms365_dia")
@@ -181,12 +181,10 @@ def check_names(settings: Settings, selection: Selection | None = None) -> list[
         ensure_managed(prefix, "data-prefix list", settings.prefix_list_name, settings.adopt_existing)
         report.append(f"data-prefix {settings.prefix_list_name}: " + ("exists (managed)" if prefix else "free"))
         policy = api.find_parcel("application-priority", app_profile, "traffic-policy", settings.traffic_policy_name)
+        check_traffic_policy(settings, policy)
         if settings.traffic_policy_mode == "existing":
-            if policy is None:
-                raise SdwanError(f"traffic policy {settings.traffic_policy_name!r} was not found")
             report.append(f"traffic policy {settings.traffic_policy_name}: exists (rules are added to it)")
         else:
-            ensure_managed(policy, "traffic policy", settings.traffic_policy_name, settings.adopt_existing)
             report.append(f"traffic policy {settings.traffic_policy_name}: "
                           + ("exists (managed)" if policy else "free"))
         if selection.wants_urls:

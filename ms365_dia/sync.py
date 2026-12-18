@@ -29,16 +29,18 @@ from .config import Settings
 from .ms365 import EndpointSet, Ms365Client
 from .snapshots import Snapshot, SnapshotStore
 from .policy import (
+    ADD_TO_DIRECTIONS,
     MANAGED_DESCRIPTION,
     app_list_payload,
     data_prefix_payload,
     merge_into_existing,
     ms365_sequences,
     payload_matches,
+    policy_direction,
     prefixes_from_payload,
     traffic_policy_payload,
 )
-from .sdwan import SdwanApi, SdwanError
+from .sdwan import SdwanApi, SdwanError, custom_app_status
 from .selection import Selection, apply_selection
 
 log = logging.getLogger("ms365_dia")
@@ -133,6 +135,22 @@ def _log_diff(label: str, added: list[str], removed: list[str]) -> None:
             log.info("  %s ... and %d more %s", sign, len(items) - MAX_LOGGED_ITEMS, label)
 
 
+def check_traffic_policy(settings: Settings, existing_tp: dict | None) -> None:
+    """Refuse a traffic policy this run must not write, before anything is written."""
+    if settings.traffic_policy_mode == "existing":
+        if existing_tp is None:
+            raise SdwanError(
+                f"traffic policy {settings.traffic_policy_name!r} was not found in policy group "
+                f"{settings.policy_group!r}; collect the information again and choose a policy")
+        direction = policy_direction(existing_tp["payload"])
+        if direction not in ADD_TO_DIRECTIONS:
+            raise SdwanError(
+                f"traffic policy {settings.traffic_policy_name!r} has direction {direction!r}; "
+                "NAT DIA rules can only be added to a policy with direction service or all")
+    else:
+        ensure_managed(existing_tp, "traffic policy", settings.traffic_policy_name, settings.adopt_existing)
+
+
 class LiveSource:
     """Ask Microsoft now and save what was fetched as a snapshot."""
 
@@ -193,7 +211,8 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
     app_profile = api.profile_id(group, "application-priority")
     object_profile = api.profile_id(group, "policy-object")
 
-    targets = resolve_targets(api.associated_devices(group_id), settings.target_devices, settings.policy_group)
+    associated_devices = api.associated_devices(group_id)
+    targets = resolve_targets(associated_devices, settings.target_devices, settings.policy_group)
     target_ids = [t["id"] for t in targets]
     log.info("targets: %s", ", ".join(f"{t.get('host-name')} (site {t.get('site-id')})" for t in targets))
 
@@ -210,6 +229,13 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
         existing_app_list = api.find_parcel("policy-object", object_profile, "app-list", settings.app_list_name)
         ensure_managed(existing_app_list, "application list", settings.app_list_name, settings.adopt_existing)
     existing_urls = sorted(s.lower() for s in (existing_app or {}).get("serverNames", []))
+
+    existing_tp = api.find_parcel("application-priority", app_profile, "traffic-policy",
+                                  settings.traffic_policy_name)
+    check_traffic_policy(settings, existing_tp)
+    site_uuids: list[str] = []
+    if settings.restrict_to_target_sites:
+        site_uuids = sorted(api.site_uuids({str(t.get("site-id")) for t in targets}).values())
 
     # --- what Microsoft says and what the selection takes from it ------------------------
     signature = dict(selection.signature(), instance=settings.ms365_instance, tenant=settings.ms365_tenant)
@@ -238,14 +264,24 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
 
     deploy_changes: list[str] = []
 
+    def before_deploy_write(change: str) -> None:
+        """Remember that our own write still needs a deploy, so a failed deploy is retried."""
+        pending = state.setdefault("pending_deploy", {"since": _now(), "devices": target_ids, "changes": []})
+        pending["devices"] = sorted(set(pending["devices"]) | set(target_ids))
+        pending["changes"].append(change)
+        store.save(state)
+
     # --- data-prefix ---------------------------------------------------------------------
     prefix_id: str | None = None
     if prefixes:
         prefix_payload = data_prefix_payload(settings.prefix_list_name, prefixes)
         if existing_prefix is None:
             deploy_changes.append(f"create data-prefix {settings.prefix_list_name} ({len(prefixes)} prefixes)")
-            prefix_id = PLACEHOLDER_ID if dry_run else api.create_parcel(
-                "policy-object", object_profile, "data-prefix", prefix_payload)
+            if dry_run:
+                prefix_id = PLACEHOLDER_ID
+            else:
+                before_deploy_write(deploy_changes[-1])
+                prefix_id = api.create_parcel("policy-object", object_profile, "data-prefix", prefix_payload)
         else:
             prefix_id = existing_prefix["parcelId"]
             if not payload_matches(existing_prefix["payload"], prefix_payload):
@@ -255,6 +291,7 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
                     f"update data-prefix {settings.prefix_list_name} (+{len(added)} -{len(removed)})")
                 _log_diff("prefixes", added, removed)
                 if not dry_run:
+                    before_deploy_write(deploy_changes[-1])
                     api.update_parcel("policy-object", object_profile, "data-prefix", prefix_id, prefix_payload)
     elif existing_prefix is not None:
         log.info("IP prefixes are not selected; data-prefix %s is left unused", settings.prefix_list_name)
@@ -281,38 +318,40 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
                 _log_diff("URLs", added, removed)
                 if not dry_run:
                     api.save_custom_app(full_name, urls, custom_app_id)
+            else:
+                status = custom_app_status(existing_app)
+                if status == "failed":
+                    info_changes.append(
+                        f"re-apply custom application {full_name} (SD-AVC status {existing_app.get('sdavcStatus')})")
+                    if not dry_run:
+                        api.save_custom_app(full_name, urls, custom_app_id)
+                elif status == "pending" and not dry_run:
+                    log.info("custom application %s is still being applied (%s); waiting",
+                             full_name, existing_app.get("sdavcStatus"))
+                    api.wait_custom_app(full_name, urls, fail_fast=True)
 
         list_payload = app_list_payload(settings.app_list_name, full_name)
         if existing_app_list is None:
             deploy_changes.append(f"create application list {settings.app_list_name}")
-            app_list_id = PLACEHOLDER_ID if dry_run else api.create_parcel(
-                "policy-object", object_profile, "app-list", list_payload)
+            if dry_run:
+                app_list_id = PLACEHOLDER_ID
+            else:
+                before_deploy_write(deploy_changes[-1])
+                app_list_id = api.create_parcel("policy-object", object_profile, "app-list", list_payload)
         else:
             app_list_id = existing_app_list["parcelId"]
             if not payload_matches(existing_app_list["payload"], list_payload):
                 deploy_changes.append(f"update application list {settings.app_list_name}")
                 if not dry_run:
+                    before_deploy_write(deploy_changes[-1])
                     api.update_parcel("policy-object", object_profile, "app-list", app_list_id, list_payload)
     elif selection.wants_urls is False and state.get("custom_app_id"):
         log.info("URLs are not selected; custom application %s is left unused", settings.custom_app_full_name)
 
     # --- traffic policy ------------------------------------------------------------------
-    site_uuids: list[str] = []
-    if settings.restrict_to_target_sites:
-        site_uuids = sorted(api.site_uuids({str(t.get("site-id")) for t in targets}).values())
-
-    existing_tp = api.find_parcel("application-priority", app_profile, "traffic-policy",
-                                  settings.traffic_policy_name)
     if settings.traffic_policy_mode == "existing":
-        if existing_tp is None:
-            raise SdwanError(
-                f"traffic policy {settings.traffic_policy_name!r} was not found in policy group "
-                f"{settings.policy_group!r}; collect the information again and choose a policy")
         own = ms365_sequences(prefix_id, app_list_id, site_uuids, settings.nat_fallback, settings.dia_interfaces)
-        try:
-            tp_payload = merge_into_existing(existing_tp["payload"], own)
-        except ValueError as exc:
-            raise SdwanError(str(exc)) from exc
+        tp_payload = merge_into_existing(existing_tp["payload"], own)
         verb = "add MS365 rules to"
         # The operator's own rules are theirs to deploy; only ours decide whether we deploy.
         deployed_policy = {"name": settings.traffic_policy_name, "sequences": own}
@@ -320,22 +359,24 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
         tp_payload = traffic_policy_payload(
             settings.traffic_policy_name, settings.service_vpns, prefix_id, app_list_id, site_uuids,
             settings.nat_fallback, settings.dia_interfaces)
-        ensure_managed(existing_tp, "traffic policy", settings.traffic_policy_name, settings.adopt_existing)
         verb = "update"
         deployed_policy = tp_payload
     if existing_tp is None:
         deploy_changes.append(f"create traffic-policy {settings.traffic_policy_name}")
         if not dry_run:
+            before_deploy_write(deploy_changes[-1])
             api.create_parcel("application-priority", app_profile, "traffic-policy", tp_payload)
     elif not payload_matches(existing_tp["payload"], tp_payload):
         deploy_changes.append(f"{verb} traffic-policy {settings.traffic_policy_name}")
         if not dry_run:
+            before_deploy_write(deploy_changes[-1])
             api.update_parcel("application-priority", app_profile, "traffic-policy",
                               existing_tp["parcelId"], tp_payload)
 
     result.changes = info_changes + deploy_changes
     current = fingerprint(prefixes, deployed_policy, target_ids)
-    need_deploy = force or bool(deploy_changes) or state.get("deployed_fingerprint") != current
+    pending = state.get("pending_deploy")
+    need_deploy = force or bool(deploy_changes) or bool(pending) or state.get("deployed_fingerprint") != current
     stale = [t.get("host-name") for t in targets if str(t.get("policyGroupUpToDate")).lower() == "false"]
 
     recorded = dict(
@@ -356,7 +397,10 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
             store.save(recorded)
         return result
 
-    if not deploy_changes:
+    if not deploy_changes and pending:
+        result.changes.append(f"deploy (left pending by an earlier run since {pending.get('since')}: "
+                              f"{'; '.join(pending.get('changes', []))})")
+    elif not deploy_changes:
         result.changes.append("deploy (objects already current, last deploy not recorded)")
     for change in result.changes:
         log.info("plan: %s", change)
@@ -372,7 +416,9 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
         if settings.output_dir is not None:
             _save_preview(settings.output_dir, label, preview)
 
-    task_id = api.deploy(group_id, target_ids)
+    associated = {d["id"] for d in associated_devices}
+    deploy_ids = target_ids + sorted(set((pending or {}).get("devices", [])) & associated - set(target_ids))
+    task_id = api.deploy(group_id, deploy_ids)
     result.task_id = task_id
     log.info("deploy started: %s", task_id)
     rows = api.wait_for_task(task_id, settings.deploy_timeout)
@@ -385,5 +431,6 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
 
     result.deployed = True
     log.info("deploy succeeded on %s", ", ".join(r.get("host-name", r.get("deviceID", "?")) for r in rows))
+    recorded.pop("pending_deploy", None)
     store.save(dict(recorded, deployed_fingerprint=current, last_deployed=_now(), last_task_id=task_id))
     return result

@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from ms365_dia import web
-from ms365_dia.config import ConfigError, load_settings, parse_env_file
+from ms365_dia.config import ConfigError, load_settings, parse_env_file, write_env_file
 from ms365_dia.ms365 import parse_endpoint_sets
 from ms365_dia.schedule import LaunchdScheduler
 from ms365_dia.selection import Selection, SelectionError, apply_selection, load_selection_at, url_is_supported
@@ -200,9 +200,23 @@ class UnconfiguredTest(WebTestBase):
         self.assertEqual((saved["VMANAGE_URL"], saved["VMANAGE_PASSWORD"]), ("https://manager.example.com", "s3cret pass"))
 
         with mock.patch.object(web, "test_connection", return_value="20.18.1") as tested:
-            status, _ = self.post("/api/connection", {"url": "https://manager.example.com", "username": "admin2"})
+            status, _ = self.post("/api/connection", {"url": "https://manager.example.com:443/", "username": "admin"})
         self.assertEqual(status, 200)
         self.assertEqual(tested.call_args[0][0].password, "s3cret pass", "a blank password keeps the saved one")
+
+    def test_saved_password_is_never_sent_to_another_manager_or_user(self) -> None:
+        write_env_file(self.env_file, {"VMANAGE_URL": "https://manager.example.com",
+                                       "VMANAGE_USERNAME": "admin", "VMANAGE_PASSWORD": "s3cret pass"})
+        before = self.env_file.read_text(encoding="utf-8")
+        for label, body in {"host": {"url": "https://evil.example.com", "username": "admin"},
+                            "port": {"url": "https://manager.example.com:8443", "username": "admin"},
+                            "user": {"url": "https://manager.example.com", "username": "admin2"}}.items():
+            with mock.patch.object(web, "test_connection", return_value="20.18.1") as tested:
+                status, data = self.post("/api/connection", body)
+            self.assertEqual(status, 400, label)
+            self.assertIn("パスワード", data["error"])
+            tested.assert_not_called()
+        self.assertEqual(self.env_file.read_text(encoding="utf-8"), before)
 
     def test_failed_login_saves_nothing(self) -> None:
         with mock.patch.object(web, "test_connection", side_effect=VManageError("HTTP 401", 401, "")):
@@ -221,11 +235,11 @@ class TargetTest(WebTestBase):
                      "diaInterfaces": ["GigabitEthernet1"]}, **extra)
 
     def test_needs_discovery_first(self) -> None:
-        self.assertEqual(self.post("/api/target", self.base())[0], 409)
+        self.assertEqual(self.post("/api/settings", {"target": self.base()})[0], 409)
 
     def test_dedicated_target_is_written_to_env(self) -> None:
         self.write_discovery()
-        status, data = self.post("/api/target", self.base())
+        status, data = self.post("/api/settings", {"target": self.base()})
         self.assertEqual(status, 200, data)
         saved = parse_env_file(self.env_file)
         self.assertEqual((saved["TRAFFIC_POLICY_MODE"], saved["SERVICE_VPNS"], saved["NAT_FALLBACK"]),
@@ -235,7 +249,7 @@ class TargetTest(WebTestBase):
 
     def test_existing_target(self) -> None:
         self.write_discovery()
-        status, _ = self.post("/api/target", self.base(mode="existing", policyName="Guest_Policy"))
+        status, _ = self.post("/api/settings", {"target": self.base(mode="existing", policyName="Guest_Policy")})
         self.assertEqual(status, 200)
         self.assertEqual(parse_env_file(self.env_file)["TRAFFIC_POLICY_NAME"], "Guest_Policy")
 
@@ -252,8 +266,52 @@ class TargetTest(WebTestBase):
         }
         before = self.env_file.read_text(encoding="utf-8")
         for label, body in cases.items():
-            self.assertEqual(self.post("/api/target", body)[0], 400, label)
+            self.assertEqual(self.post("/api/settings", {"target": body})[0], 400, label)
         self.assertEqual(self.env_file.read_text(encoding="utf-8"), before)
+
+
+class SettingsTogetherTest(WebTestBase):
+    base = TargetTest.base
+
+    def test_bad_selection_saves_no_target_and_bad_target_saves_no_selection(self) -> None:
+        self.write_discovery()
+        self.save_snapshot()
+        env_before = self.env_file.read_text(encoding="utf-8")
+        status, _ = self.post("/api/settings", {"target": self.base(policyName="Other"),
+                                                "selection": {"mode": "subset", "extra_urls": ["a.*.com"]}})
+        self.assertEqual(status, 400)
+        self.assertEqual(self.env_file.read_text(encoding="utf-8"), env_before)
+        status, _ = self.post("/api/settings", {"target": self.base(devices=["BR9"]), "selection": {"mode": "all"}})
+        self.assertEqual(status, 400)
+        self.assertFalse(self.app.options.selection_file.exists())
+        status, data = self.post("/api/settings", {"target": self.base(policyName="Other"), "selection": {"mode": "all"}})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(parse_env_file(self.env_file)["TRAFFIC_POLICY_NAME"], "Other")
+        self.assertTrue(self.app.options.selection_file.exists())
+
+    def test_selection_is_rolled_back_when_env_cannot_be_written(self) -> None:
+        self.write_discovery()
+        self.save_snapshot()
+        with mock.patch.object(web, "write_env_file", side_effect=PermissionError("read-only")):
+            status, _ = self.post("/api/settings", {"target": self.base(), "selection": {"mode": "all"}})
+        self.assertEqual(status, 502)
+        self.assertFalse(self.app.options.selection_file.exists())
+
+    def test_name_check_uses_page_values_and_saves_nothing(self) -> None:
+        self.write_discovery()
+        self.save_snapshot()
+        env_before = self.env_file.read_text(encoding="utf-8")
+        with mock.patch.object(web, "check_names", return_value=["ok"]) as checked:
+            status, data = self.post("/api/names", {"target": self.base(policyName="Other"),
+                                                    "selection": {"mode": "all"}})
+        self.assertEqual((status, data["report"]), (200, ["ok"]))
+        settings, selection = checked.call_args[0]
+        self.assertEqual((settings.traffic_policy_name, selection.mode), ("Other", "all"))
+        self.assertEqual(self.env_file.read_text(encoding="utf-8"), env_before)
+        self.assertFalse(self.app.options.selection_file.exists())
+        with mock.patch.object(web, "check_names") as checked:
+            self.assertEqual(self.post("/api/names", {"target": self.base(devices=["BR9"])})[0], 400)
+        checked.assert_not_called()
 
 
 class SelectionApiTest(WebTestBase):
@@ -275,13 +333,13 @@ class SelectionApiTest(WebTestBase):
         self.assertEqual(result["skippedUrls"], ["autodiscover.*.onmicrosoft.com"])
         status, result = self.post("/api/preview", {"selection": selection, "snapshot": old.id})
         self.assertEqual(result["prefixes"], ["13.107.6.152/31"])
-        self.assertEqual(self.post("/api/selection", {"selection": selection, "snapshot": old.id})[0], 200)
+        self.assertEqual(self.post("/api/settings", {"selection": selection, "snapshot": old.id})[0], 200)
         saved = load_selection_at(self.app.options.selection_file, Selection())
         self.assertEqual((saved.ip_set_ids, saved.known_set_ids), ([1, 4], [1, 2, 3]))
 
     def test_invalid_input_is_400_and_not_saved(self) -> None:
         self.save_snapshot()
-        status, _ = self.post("/api/selection", {"selection": {"mode": "subset", "extra_urls": ["a.*.com"]}})
+        status, _ = self.post("/api/settings", {"selection": {"mode": "subset", "extra_urls": ["a.*.com"]}})
         self.assertEqual(status, 400)
         self.assertFalse(self.app.options.selection_file.exists())
         self.assertEqual(self.post("/api/preview", {"selection": {"mode": "all"}, "snapshot": "live"})[0], 400)

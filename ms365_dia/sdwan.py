@@ -26,6 +26,16 @@ class SdwanError(RuntimeError):
     pass
 
 
+def custom_app_status(app: dict) -> str:
+    """`ok`, `failed`, or `pending` for a custom application's SD-AVC status."""
+    status = str(app.get("sdavcStatus", "")).strip().lower()
+    if not status or status in CUSTOM_APP_OK:
+        return "ok"
+    if "fail" in status or "error" in status:
+        return "failed"
+    return "pending"
+
+
 class SdwanApi:
     def __init__(self, client: Transport, sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic) -> None:
@@ -123,13 +133,25 @@ class SdwanApi:
             self.client.put(f"{CUSTOM_APP}/{app_id}", body)
         else:
             self.client.post(CUSTOM_APP, body)
+        return self.wait_custom_app(full_name, servers, timeout, interval)
+
+    def wait_custom_app(self, full_name: str, servers: list[str], timeout: int = 180, interval: float = 3.0,
+                        fail_fast: bool = False) -> str:
+        """Wait until the custom application has these servers and SD-AVC reports it applied.
+
+        Right after a create or update the old status can still be listed, so a
+        failed status only ends the wait early when `fail_fast` is set.
+        """
         deadline = self._clock() + timeout
         wanted = sorted(servers)
         while True:
             app = self.find_custom_app(full_name)
-            if (app and sorted(app.get("serverNames", [])) == wanted
-                    and str(app.get("sdavcStatus", "")).lower() in CUSTOM_APP_OK):
-                return app["appId"]
+            if app and sorted(app.get("serverNames", [])) == wanted:
+                status = custom_app_status(app)
+                if status == "ok":
+                    return app["appId"]
+                if status == "failed" and fail_fast:
+                    raise SdwanError(f"custom application {full_name!r} failed to apply ({app.get('sdavcStatus')})")
             if self._clock() >= deadline:
                 status = app.get("sdavcStatus") if app else "not found"
                 raise SdwanError(f"custom application {full_name!r} was not applied in {timeout}s ({status})")
