@@ -131,12 +131,16 @@ class SdwanApi:
 
     def create_custom_app(self, full_name: str, servers: list[str], timeout: int = 60,
                           interval: float = 3.0) -> str:
-        """Send the create and return the new app id once it is listed ("" if not listed in time)."""
+        """Send the create and return the new app id once it is listed ("" if not listed in time).
+
+        Only an app with this name and exactly these servers counts as the one created.
+        """
         self.client.post(CUSTOM_APP, {"appName": full_name, "serverNames": servers})
         deadline = self._clock() + timeout
+        wanted = sorted(servers)
         while True:
             app = self.find_custom_app(full_name)
-            if app and app.get("appId"):
+            if app and app.get("appId") and sorted(app.get("serverNames", [])) == wanted:
                 return app["appId"]
             if self._clock() >= deadline:
                 return ""

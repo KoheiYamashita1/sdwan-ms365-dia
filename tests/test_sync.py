@@ -400,6 +400,25 @@ class UrlSyncTest(SyncTestBase):
         with self.assertRaisesRegex(SdwanError, "not created by this tool"):
             self.run_once()
 
+    def test_other_app_listed_right_after_our_create_is_never_recorded_as_ours(self) -> None:
+        post = self.manager.post
+
+        def create_still_queued(path, body):
+            if not path.endswith("/customapp"):
+                return post(path, body)
+            self.manager.custom_apps.append({"appId": "other", "appName": body["appName"], "_pending": 0,
+                                             "serverNames": ["other.example.com"], "sdavcStatus": "Created"})
+            return {"taskId": "queued"}
+        self.manager.post = create_still_queued
+        self.api._clock = iter(range(0, 100000, 200)).__next__
+        with self.assertRaises(SdwanError):
+            self.run_once()
+        self.assertNotEqual(self.store.load().get("custom_app_id"), "other")
+        self.manager.post = post
+        with self.assertRaisesRegex(SdwanError, "not created by this tool"):
+            self.run_once()
+        self.assertFalse(any(path.endswith("/customapp/other") for _, path in self.manager.writes))
+
     def test_custom_app_still_processing_is_waited_for(self) -> None:
         self.run_once()
         app = self.manager.custom_apps[0]
