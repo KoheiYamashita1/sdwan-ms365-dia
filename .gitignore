@@ -1,0 +1,11 @@
+.env
+*.env
+!sample.env
+state/
+output/
+logs/
+*.pem
+__pycache__/
+*.pyc
+.venv/
+.DS_Store

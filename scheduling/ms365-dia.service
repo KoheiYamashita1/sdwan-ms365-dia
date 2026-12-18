@@ -1,0 +1,14 @@
+# systemd service for one sync run. Pair with ms365-dia.timer.
+# Replace /opt/sdwan-ms365-dia and the user, then:
+#   sudo cp ms365-dia.service ms365-dia.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now ms365-dia.timer
+[Unit]
+Description=Sync Microsoft 365 prefixes into the SD-WAN policy group
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ms365dia
+WorkingDirectory=/opt/sdwan-ms365-dia
+ExecStart=/usr/bin/python3 -m ms365_dia --env-file /opt/sdwan-ms365-dia/.env

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS launchd job: runs the sync once an hour.
+  Replace /path/to/sdwan-ms365-dia, copy to ~/Library/LaunchAgents/, then:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.example.ms365-dia.plist
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.example.ms365-dia</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>-m</string>
+    <string>ms365_dia</string>
+    <string>--env-file</string>
+    <string>/path/to/sdwan-ms365-dia/.env</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/path/to/sdwan-ms365-dia</string>
+  <key>StartInterval</key>
+  <integer>3600</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>/path/to/sdwan-ms365-dia/logs/ms365_dia.log</string>
+  <key>StandardErrorPath</key>
+  <string>/path/to/sdwan-ms365-dia/logs/ms365_dia.log</string>
+</dict>
+</plist>
