@@ -1,9 +1,10 @@
 """Payload builders for the policy-object data-prefix and the traffic policy.
 
 The traffic policy is an Application Priority & SLA "traffic-policy" parcel
-with direction `service`. Its single rule matches the MS365 destination data
-prefix (optionally limited to the target sites) and uses the NAT VPN action, so
-SD-WAN Manager renders it into the centralized data policy as `nat use-vpn 0`.
+with direction `service`. One rule matches the MS365 destination data prefix and
+another matches the MS365 custom-application list (optionally both limited to
+the target sites). Both use the NAT VPN action, so SD-WAN Manager renders them
+into the centralized data policy as `nat use-vpn 0`.
 """
 
 from __future__ import annotations
@@ -13,7 +14,9 @@ import json
 
 MANAGED_DESCRIPTION = "Managed by sdwan-ms365-dia. Manual edits are overwritten."
 SEQUENCE_ID = 1
+URL_SEQUENCE_ID = 11
 COUNTER_NAME = "ms365_dia"
+URL_COUNTER_NAME = "ms365_dia_urls"
 
 
 def _global(value: object) -> dict:
@@ -42,30 +45,58 @@ def prefixes_from_payload(payload: dict) -> list[str]:
     return [str(n) for n in sorted(set(networks))]
 
 
-def traffic_policy_payload(name: str, vpns: list[str], prefix_parcel_id: str, site_uuids: list[str],
-                           nat_fallback: bool, dia_interfaces: list[str]) -> dict:
-    match_entries: list[dict] = [{"destinationDataPrefixList": {"refId": _global(prefix_parcel_id)}}]
-    if site_uuids:
-        match_entries.append({"hierarchyUuid": _global(sorted(site_uuids))})
+def app_list_payload(name: str, custom_app_full_name: str) -> dict:
+    return {
+        "name": name,
+        "description": MANAGED_DESCRIPTION,
+        "data": {"entries": [{"app": _global(custom_app_full_name)}], "saasApp": False},
+    }
 
+
+def _nat_action(nat_fallback: bool, dia_interfaces: list[str]) -> dict:
     nat: dict = {"useVpn": _global(True), "fallback": _global(nat_fallback)}
     if dia_interfaces:
         nat["diaInterface"] = _global(dia_interfaces)
+    return {"nat": nat}
 
-    sequence = {
-        "sequenceId": _global(SEQUENCE_ID),
-        "sequenceName": _global("ms365-dia"),
-        "sequenceIpType": _global("ipv4"),
-        "baseAction": _global("accept"),
-        "match": {"entries": match_entries},
-        "actions": [{"nat": nat}, {"count": _global(COUNTER_NAME)}],
-    }
+
+def traffic_policy_payload(name: str, vpns: list[str], prefix_parcel_id: str | None,
+                           app_list_parcel_id: str | None, site_uuids: list[str],
+                           nat_fallback: bool, dia_interfaces: list[str]) -> dict:
+    """Build the NAT DIA traffic policy.
+
+    Rule 1 matches the destination data-prefix (MS365 IPs); rule 11 matches the
+    custom-application list (MS365 URLs). Either may be absent.
+    """
+    if not prefix_parcel_id and not app_list_parcel_id:
+        raise ValueError("a traffic policy needs a data-prefix, an application list, or both")
+    site_match = [{"hierarchyUuid": _global(sorted(site_uuids))}] if site_uuids else []
+
+    sequences = []
+    if prefix_parcel_id:
+        sequences.append({
+            "sequenceId": _global(SEQUENCE_ID),
+            "sequenceName": _global("ms365-dia"),
+            "sequenceIpType": _global("ipv4"),
+            "baseAction": _global("accept"),
+            "match": {"entries": [{"destinationDataPrefixList": {"refId": _global(prefix_parcel_id)}}] + site_match},
+            "actions": [_nat_action(nat_fallback, dia_interfaces), {"count": _global(COUNTER_NAME)}],
+        })
+    if app_list_parcel_id:
+        sequences.append({
+            "sequenceId": _global(URL_SEQUENCE_ID),
+            "sequenceName": _global("ms365-dia-urls"),
+            "sequenceIpType": _global("all"),
+            "baseAction": _global("accept"),
+            "match": {"entries": [{"appList": {"refId": _global(app_list_parcel_id)}}] + site_match},
+            "actions": [_nat_action(nat_fallback, dia_interfaces), {"count": _global(URL_COUNTER_NAME)}],
+        })
     data = {
         "dataDefaultAction": _global("accept"),
         "simpleFlow": _global(True),
         "hasCorViaSig": _global(False),
         "target": {"vpn": _global(sorted(vpns)), "direction": _global("service")},
-        "sequences": [sequence],
+        "sequences": sequences,
     }
     return {"name": name, "description": MANAGED_DESCRIPTION, "data": data}
 

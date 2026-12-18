@@ -26,6 +26,9 @@ class FakeManager:
         self.writes: list[tuple[str, str]] = []
         self.deploy_status = "Success"
         self.preview_error: str | None = None
+        self.custom_apps: list[dict] = []
+        self.builtin_apps = ["office365", "webex"]
+        self.apply_delay = 1  # listings before a new custom app reports "Created"
 
     def _profile(self, path: str) -> tuple[str, str] | None:
         prefix = "/dataservice/v1/feature-profile/sdwan/"
@@ -53,6 +56,18 @@ class FakeManager:
             return {"summary": {"status": "done"},
                     "data": [{"host-name": "BR2", "status": self.deploy_status,
                               "statusId": self.deploy_status.lower()}]}
+        if path == "/dataservice/app-registry/app":
+            return {"data": [{"appName": n, "applicationSource": "inBuiltApps"} for n in self.builtin_apps]
+                    + [{"appName": a["appName"], "applicationSource": "custom"} for a in self.custom_apps]}
+        if path == "/dataservice/template/policy/customapp":
+            listing = []
+            for app in self.custom_apps:
+                item = {k: v for k, v in app.items() if not k.startswith("_")}
+                if app["_pending"] > 0:
+                    app["_pending"] -= 1
+                    item["sdavcStatus"] = "Processing"
+                listing.append(item)
+            return {"data": listing}
         profile = self._profile(path)
         if profile:
             parts = path.rstrip("/").split("/")
@@ -74,6 +89,12 @@ class FakeManager:
                 raise VManageError("HTTP 400", 400, self.preview_error)
             return {"existingConfig": "a\n", "newConfig": "a\nb\n"}
         self.writes.append(("POST", path))
+        if path == "/dataservice/template/policy/customapp":
+            app_id = next(self.ids)
+            self.custom_apps.append({"appId": app_id, "appName": body["appName"],
+                                     "serverNames": list(body["serverNames"]), "sdavcStatus": "Created",
+                                     "_pending": self.apply_delay})
+            return {"taskId": "task-1"}
         if path.endswith("/device/deploy"):
             self.up_to_date = "True"
             return {"parentTaskId": "deploy_policy_group-1"}
@@ -89,6 +110,11 @@ class FakeManager:
 
     def put(self, path: str, body: object) -> object:
         self.writes.append(("PUT", path))
+        if path.startswith("/dataservice/template/policy/customapp/"):
+            app = next(a for a in self.custom_apps if a["appId"] == path.rsplit("/", 1)[1])
+            app.update(serverNames=list(body["serverNames"]), sdavcStatus="Successfully Updated",
+                       _pending=self.apply_delay)
+            return {"taskId": "task-2"}
         profile_type, _ = self._profile(path)
         parcel_id = path.rsplit("/", 1)[1]
         for parcel in self.parcels[profile_type]:

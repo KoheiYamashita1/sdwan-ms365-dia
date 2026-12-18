@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 
 from ms365_dia.config import ConfigError, load_settings, parse_env_file
-from ms365_dia.ms365 import Ms365Client, select_ipv4_prefixes
+from ms365_dia.ms365 import Ms365Client
 from ms365_dia.policy import data_prefix_payload, payload_matches, traffic_policy_payload
 
 REQUIRED = {
@@ -43,14 +43,6 @@ class ConfigTest(unittest.TestCase):
 
 
 class Ms365Test(unittest.TestCase):
-    def test_select_filters_category_and_ipv6_and_collapses(self) -> None:
-        records = [
-            {"category": "Optimize", "ips": ["10.0.0.0/25", "10.0.0.128/25", "2603::/40"]},
-            {"category": "Default", "ips": ["192.0.2.0/24"]},
-        ]
-        self.assertEqual(select_ipv4_prefixes(records, ["Optimize", "Allow"], ["198.51.100.1"]),
-                         ["10.0.0.0/24", "198.51.100.1/32"])
-
     def test_client_urls(self) -> None:
         seen = []
 
@@ -69,12 +61,12 @@ class Ms365Test(unittest.TestCase):
 
 class PolicyTest(unittest.TestCase):
     def test_match_ignores_server_added_fields_and_order(self) -> None:
-        desired = traffic_policy_payload("MS365_DIA", ["B", "A"], "p" * 8, ["s2", "s1"], True, [])
+        desired = traffic_policy_payload("MS365_DIA", ["B", "A"], "p" * 8, None, ["s2", "s1"], True, [])
         existing = {"name": "MS365_DIA", "data": dict(desired["data"], extra={"optionType": "default"})}
         existing["data"]["target"] = {"direction": desired["data"]["target"]["direction"],
                                       "vpn": {"optionType": "global", "value": ["A", "B"]}}
         self.assertTrue(payload_matches(existing, desired))
-        changed = traffic_policy_payload("MS365_DIA", ["A", "B"], "p" * 8, ["s1"], True, [])
+        changed = traffic_policy_payload("MS365_DIA", ["A", "B"], "p" * 8, None, ["s1"], True, [])
         self.assertFalse(payload_matches(existing, changed))
 
     def test_prefix_payload(self) -> None:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import ipaddress
 import json
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
@@ -53,21 +54,69 @@ class Ms365Client:
         return data
 
 
-def select_ipv4_prefixes(endpoints: Iterable[dict], categories: Iterable[str],
-                         extra_prefixes: Iterable[str] = ()) -> list[str]:
-    """Return the collapsed, sorted IPv4 prefixes for the wanted categories."""
-    wanted = set(categories)
-    networks: list[ipaddress.IPv4Network] = []
-    for record in endpoints:
-        if record.get("category") not in wanted:
-            continue
+@dataclass(frozen=True)
+class EndpointSet:
+    """One Microsoft endpoint set: an app (service area), a category, and its IPs and URLs."""
+
+    id: int
+    service_area: str
+    app_name: str
+    category: str
+    required: bool
+    express_route: bool
+    tcp_ports: str
+    udp_ports: str
+    notes: str
+    ips: tuple[str, ...]
+    urls: tuple[str, ...]
+
+    def as_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "serviceArea": self.service_area,
+            "appName": self.app_name,
+            "category": self.category,
+            "required": self.required,
+            "expressRoute": self.express_route,
+            "tcpPorts": self.tcp_ports,
+            "udpPorts": self.udp_ports,
+            "notes": self.notes,
+            "ips": list(self.ips),
+            "urls": list(self.urls),
+        }
+
+
+def parse_endpoint_sets(records: Iterable[dict]) -> list[EndpointSet]:
+    """Turn the web service records into EndpointSets (IPv4 only), ordered by app, then id."""
+    sets = []
+    for record in records:
+        ips = []
         for value in record.get("ips", []):
             network = ipaddress.ip_network(value, strict=False)
             if network.version == 4:
-                networks.append(network)
-    for value in extra_prefixes:
+                ips.append(str(network))
+        service_area = str(record.get("serviceArea", ""))
+        sets.append(EndpointSet(
+            id=int(record["id"]),
+            service_area=service_area,
+            app_name=str(record.get("serviceAreaDisplayName") or service_area),
+            category=str(record.get("category", "")),
+            required=bool(record.get("required", False)),
+            express_route=bool(record.get("expressRoute", False)),
+            tcp_ports=str(record.get("tcpPorts", "")),
+            udp_ports=str(record.get("udpPorts", "")),
+            notes=str(record.get("notes", "")),
+            ips=tuple(ips),
+            urls=tuple(str(u) for u in record.get("urls", [])),
+        ))
+    return sorted(sets, key=lambda s: (s.app_name, s.id))
+
+
+def collapse_ipv4(values: Iterable[str]) -> list[str]:
+    networks = []
+    for value in values:
         network = ipaddress.ip_network(value, strict=False)
         if network.version != 4:
-            raise ValueError(f"EXTRA_PREFIXES accepts IPv4 only: {value}")
+            raise ValueError(f"IPv4 only: {value}")
         networks.append(network)
     return [str(n) for n in ipaddress.collapse_addresses(networks)]

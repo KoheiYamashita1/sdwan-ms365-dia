@@ -9,6 +9,9 @@ from typing import Protocol
 from .vmanage import VManageError
 
 FP = "/dataservice/v1/feature-profile/sdwan"
+CUSTOM_APP = "/dataservice/template/policy/customapp"
+APP_REGISTRY = "/dataservice/app-registry/app"
+CUSTOM_APP_OK = {"created", "successfully updated"}
 PG = "/dataservice/v1/policy-group"
 DONE_STATUSES = {"success", "failure", "failed", "skipped"}
 
@@ -70,6 +73,67 @@ class SdwanApi:
     def update_parcel(self, profile_type: str, profile_id: str, parcel_type: str, parcel_id: str,
                       payload: dict) -> None:
         self.client.put(f"{FP}/{profile_type}/{profile_id}/{parcel_type}/{parcel_id}", payload)
+
+    def custom_apps(self) -> list[dict]:
+        result = self.client.get(CUSTOM_APP) or {}
+        return list(result.get("data", []))
+
+    def find_custom_app(self, full_name: str) -> dict | None:
+        for app in self.custom_apps():
+            if app.get("appName", "").lower() == full_name.lower():
+                return app
+        return None
+
+    def builtin_app_names(self) -> set[str]:
+        result = self.client.get(APP_REGISTRY) or {}
+        return {a["appName"].lower() for a in result.get("data", [])
+                if a.get("applicationSource") != "custom" and a.get("appName")}
+
+    def check_custom_app_name(self, full_name: str, base_name: str, managed_app_id: str,
+                              adopt: bool) -> dict | None:
+        """Refuse names that collide with a built-in application or an app we did not create.
+
+        vManage silently accepts a custom application whose name equals a built-in
+        application, which later breaks policies that reference it. Returns the
+        existing app when it is ours (or adopted), otherwise None.
+        """
+        builtin = self.builtin_app_names()
+        for candidate in (full_name.lower(), base_name.lower()):
+            if candidate in builtin:
+                raise SdwanError(
+                    f"custom application name {full_name!r} collides with a built-in application "
+                    f"({candidate!r}); set CUSTOM_APP_NAME to something unique")
+        existing = self.find_custom_app(full_name)
+        if existing is None:
+            return None
+        if existing.get("appId") == managed_app_id or adopt:
+            return existing
+        raise SdwanError(
+            f"a custom application named {full_name!r} already exists and was not created by this "
+            "tool; choose another CUSTOM_APP_NAME, or set ADOPT_EXISTING=true to take it over")
+
+    def save_custom_app(self, full_name: str, servers: list[str], app_id: str | None,
+                        timeout: int = 180, interval: float = 3.0) -> str:
+        """Create or update a custom application and wait until SD-AVC has applied it.
+
+        vManage answers with a task id and applies the change asynchronously.
+        """
+        body = {"appName": full_name, "serverNames": servers}
+        if app_id:
+            self.client.put(f"{CUSTOM_APP}/{app_id}", body)
+        else:
+            self.client.post(CUSTOM_APP, body)
+        deadline = self._clock() + timeout
+        wanted = sorted(servers)
+        while True:
+            app = self.find_custom_app(full_name)
+            if (app and sorted(app.get("serverNames", [])) == wanted
+                    and str(app.get("sdavcStatus", "")).lower() in CUSTOM_APP_OK):
+                return app["appId"]
+            if self._clock() >= deadline:
+                status = app.get("sdavcStatus") if app else "not found"
+                raise SdwanError(f"custom application {full_name!r} was not applied in {timeout}s ({status})")
+            self._sleep(interval)
 
     def associated_devices(self, group_id: str) -> list[dict]:
         result = self.client.get(f"{PG}/{group_id}/device/associate") or {}

@@ -18,6 +18,9 @@ VALID_CATEGORIES = ("Optimize", "Allow", "Default")
 VALID_INSTANCES = ("Worldwide", "China", "USGovDoD", "USGovGCCHigh")
 VALID_SERVICE_AREAS = ("Common", "Exchange", "SharePoint", "Skype")
 OBJECT_NAME_RE = re.compile(r'^[^&<>! "]{1,32}$')
+CUSTOM_APP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,55}$")
+CUSTOM_APP_SUFFIX = "-Custom"
+LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 _ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
 
@@ -95,6 +98,9 @@ class Settings:
     target_devices: list[str]
     service_vpns: list[str]
     prefix_list_name: str
+    custom_app_name: str
+    app_list_name: str
+    adopt_existing: bool
     traffic_policy_name: str
     restrict_to_target_sites: bool
     nat_fallback: bool
@@ -105,9 +111,17 @@ class Settings:
     ms365_tenant: str
     extra_prefixes: list[str]
     state_file: Path
+    selection_file: Path
+    web_host: str
+    web_port: int
     output_dir: Path | None
     deploy_timeout: int
     http_timeout: int
+
+    @property
+    def custom_app_full_name(self) -> str:
+        """vManage requires custom application names to end with -Custom."""
+        return self.custom_app_name + CUSTOM_APP_SUFFIX
 
 
 def load_settings(env: dict[str, str]) -> Settings:
@@ -156,6 +170,22 @@ def load_settings(env: dict[str, str]) -> Settings:
         if not OBJECT_NAME_RE.match(name):
             raise ConfigError(f"{key} must be 1-32 characters without spaces or &<>!\"")
 
+    custom_app_name = env.get("CUSTOM_APP_NAME", "").strip() or "MS365DIA-urls"
+    if custom_app_name.endswith(CUSTOM_APP_SUFFIX):
+        custom_app_name = custom_app_name[: -len(CUSTOM_APP_SUFFIX)]
+    if not CUSTOM_APP_NAME_RE.match(custom_app_name):
+        raise ConfigError("CUSTOM_APP_NAME must be letters, digits, - or _ (up to 56 characters)")
+    app_list_name = env.get("APP_LIST_NAME", "").strip() or "MS365DIA_urls_apps"
+    if not OBJECT_NAME_RE.match(app_list_name):
+        raise ConfigError("APP_LIST_NAME must be 1-32 characters without spaces or &<>!\"")
+
+    web_host = env.get("WEB_HOST", "").strip() or "127.0.0.1"
+    if web_host not in LOOPBACK_HOSTS:
+        raise ConfigError(f"WEB_HOST must be a loopback address ({', '.join(LOOPBACK_HOSTS)})")
+    web_port = _int(env, "WEB_PORT", 8765)
+    if web_port > 65535:
+        raise ConfigError("WEB_PORT must be 1-65535")
+
     output_value = env.get("OUTPUT_DIR", "").strip()
 
     return Settings(
@@ -168,6 +198,9 @@ def load_settings(env: dict[str, str]) -> Settings:
         target_devices=_split_list(env["TARGET_DEVICES"]),
         service_vpns=_split_list(env["SERVICE_VPNS"]),
         prefix_list_name=prefix_list_name,
+        custom_app_name=custom_app_name,
+        app_list_name=app_list_name,
+        adopt_existing=_bool(env, "ADOPT_EXISTING", False),
         traffic_policy_name=traffic_policy_name,
         restrict_to_target_sites=_bool(env, "RESTRICT_TO_TARGET_SITES", True),
         nat_fallback=_bool(env, "NAT_FALLBACK", True),
@@ -178,6 +211,9 @@ def load_settings(env: dict[str, str]) -> Settings:
         ms365_tenant=env.get("MS365_TENANT", "").strip(),
         extra_prefixes=_split_list(env.get("EXTRA_PREFIXES")),
         state_file=Path(env.get("STATE_FILE", "").strip() or "state/ms365_dia_state.json").expanduser(),
+        selection_file=Path(env.get("SELECTION_FILE", "").strip() or "config/selection.json").expanduser(),
+        web_host=web_host,
+        web_port=web_port,
         output_dir=Path(output_value).expanduser() if output_value else None,
         deploy_timeout=_int(env, "DEPLOY_TIMEOUT", 1200, minimum=30),
         http_timeout=_int(env, "HTTP_TIMEOUT", 60, minimum=5),

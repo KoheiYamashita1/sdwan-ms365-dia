@@ -1,9 +1,15 @@
 """Decide whether anything changed and, if so, update objects and deploy.
 
-A run is a no-op when the Microsoft version, the data-prefix contents, the
-traffic policy, and the target device set all match what the last successful
-deploy recorded. The fingerprint is only written after a successful deploy, so
-a failed preview or deploy is retried on the next run.
+A run is a no-op when the Microsoft version, the selection, the objects in
+SD-WAN Manager, and the target device set all match what the last successful
+run recorded. The deploy fingerprint is only written after a successful deploy,
+so a failed preview or deploy is retried on the next run.
+
+Objects owned by this tool (all carry MANAGED_DESCRIPTION, except the custom
+application, which is tracked by id in the state file):
+  data-prefix       MS365 IPv4 prefixes
+  custom application  MS365 URLs (name ends in -Custom), plus an app-list parcel
+  traffic-policy    NAT DIA rules for the prefix list and the app list
 """
 
 from __future__ import annotations
@@ -18,14 +24,23 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import Settings
-from .ms365 import Ms365Client, select_ipv4_prefixes
-from .policy import data_prefix_payload, payload_matches, prefixes_from_payload, traffic_policy_payload
+from .ms365 import EndpointSet, Ms365Client, parse_endpoint_sets
+from .policy import (
+    MANAGED_DESCRIPTION,
+    app_list_payload,
+    data_prefix_payload,
+    payload_matches,
+    prefixes_from_payload,
+    traffic_policy_payload,
+)
 from .sdwan import SdwanApi, SdwanError
+from .selection import Selection, apply_selection
 
 log = logging.getLogger("ms365_dia")
 
 PLACEHOLDER_ID = "00000000-0000-0000-0000-000000000000"
 SUCCESS = "success"
+MAX_LOGGED_ITEMS = 40
 
 
 class StateStore:
@@ -49,6 +64,9 @@ class SyncResult:
     deployed: bool = False
     changes: list[str] = field(default_factory=list)
     task_id: str = ""
+    prefixes: list[str] = field(default_factory=list)
+    urls: list[str] = field(default_factory=list)
+    skipped_urls: list[str] = field(default_factory=list)
 
 
 def _now() -> str:
@@ -79,6 +97,16 @@ def resolve_targets(devices: list[dict], wanted: list[str], group_name: str) -> 
     return targets
 
 
+def ensure_managed(parcel: dict | None, kind: str, name: str, adopt: bool) -> None:
+    """Refuse to overwrite a same-named object that this tool did not create."""
+    if parcel is None or adopt:
+        return
+    if parcel.get("payload", {}).get("description") != MANAGED_DESCRIPTION:
+        raise SdwanError(
+            f"a {kind} named {name!r} already exists and was not created by this tool; "
+            "choose another name in .env, or set ADOPT_EXISTING=true to take it over")
+
+
 def _save_preview(output_dir: Path, label: str, preview: dict) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -90,7 +118,20 @@ def _save_preview(output_dir: Path, label: str, preview: dict) -> None:
     (output_dir / f"preview-{stamp}-{label}.diff").write_text("\n".join(diff) + "\n", encoding="utf-8")
 
 
-def run_sync(settings: Settings, api: SdwanApi, ms_factory, store: StateStore,
+def _log_diff(label: str, added: list[str], removed: list[str]) -> None:
+    for sign, items in (("+", added), ("-", removed)):
+        for item in items[:MAX_LOGGED_ITEMS]:
+            log.info("  %s %s", sign, item)
+        if len(items) > MAX_LOGGED_ITEMS:
+            log.info("  %s ... and %d more %s", sign, len(items) - MAX_LOGGED_ITEMS, label)
+
+
+def fetch_endpoint_sets(settings: Settings, ms: Ms365Client, selection: Selection) -> list[EndpointSet]:
+    areas = selection.service_areas if selection.mode == "filter" else []
+    return parse_endpoint_sets(ms.endpoints(areas, settings.ms365_tenant))
+
+
+def run_sync(settings: Settings, selection: Selection, api: SdwanApi, ms_factory, store: StateStore,
              dry_run: bool = False, force: bool = False) -> SyncResult:
     result = SyncResult()
     state = store.load()
@@ -100,6 +141,7 @@ def run_sync(settings: Settings, api: SdwanApi, ms_factory, store: StateStore,
     version = ms.latest_version()
     log.info("Microsoft 365 %s version: %s (last applied: %s)",
              settings.ms365_instance, version, state.get("ms365_version", "none"))
+    log.info("selection mode: %s", selection.mode)
 
     group = api.find_policy_group(settings.policy_group)
     group_id = group["id"]
@@ -110,85 +152,147 @@ def run_sync(settings: Settings, api: SdwanApi, ms_factory, store: StateStore,
     target_ids = [t["id"] for t in targets]
     log.info("targets: %s", ", ".join(f"{t.get('host-name')} (site {t.get('site-id')})" for t in targets))
 
+    # --- what exists in SD-WAN Manager now -----------------------------------------------
     existing_prefix = api.find_parcel("policy-object", object_profile, "data-prefix", settings.prefix_list_name)
-    existing_prefixes = prefixes_from_payload(existing_prefix["payload"]) if existing_prefix else None
+    ensure_managed(existing_prefix, "data-prefix list", settings.prefix_list_name, settings.adopt_existing)
+    existing_prefixes = prefixes_from_payload(existing_prefix["payload"]) if existing_prefix else []
 
-    selection = {
-        "instance": settings.ms365_instance,
-        "categories": sorted(settings.ms365_categories),
-        "serviceAreas": sorted(settings.ms365_service_areas),
-        "tenant": settings.ms365_tenant,
-        "extraPrefixes": sorted(settings.extra_prefixes),
-    }
+    existing_app = existing_app_list = None
+    if selection.wants_urls:
+        existing_app = api.check_custom_app_name(
+            settings.custom_app_full_name, settings.custom_app_name,
+            state.get("custom_app_id", ""), settings.adopt_existing)
+        existing_app_list = api.find_parcel("policy-object", object_profile, "app-list", settings.app_list_name)
+        ensure_managed(existing_app_list, "application list", settings.app_list_name, settings.adopt_existing)
+    existing_urls = sorted(s.lower() for s in (existing_app or {}).get("serverNames", []))
+
+    # --- what Microsoft says and what the selection takes from it ------------------------
+    signature = dict(selection.signature(), instance=settings.ms365_instance, tenant=settings.ms365_tenant)
     need_fetch = (
         force
-        or existing_prefix is None
         or state.get("ms365_version") != version
-        or state.get("selection") != selection
+        or state.get("selection_signature") != signature
         or existing_prefixes != state.get("prefixes")
+        or existing_urls != state.get("urls", [])
     )
     if need_fetch:
-        endpoints = ms.endpoints(settings.ms365_service_areas, settings.ms365_tenant)
-        prefixes = select_ipv4_prefixes(endpoints, settings.ms365_categories, settings.extra_prefixes)
-        log.info("fetched %d IPv4 prefixes (categories: %s)", len(prefixes), ",".join(settings.ms365_categories))
+        sets = fetch_endpoint_sets(settings, ms, selection)
+        selected = apply_selection(selection, sets)
+        prefixes, urls, skipped = selected.prefixes, selected.urls, selected.skipped_urls
+        log.info("selected %d IPv4 prefixes and %d URLs (%d URLs skipped as unsupported)",
+                 len(prefixes), len(urls), len(skipped))
+        for url in skipped:
+            log.info("  skipped unsupported URL: %s", url)
     else:
-        prefixes = list(state["prefixes"])
-    if not prefixes:
-        raise SdwanError("the Microsoft 365 selection produced no IPv4 prefixes; refusing to continue")
+        prefixes, urls, skipped = list(state["prefixes"]), list(state.get("urls", [])), list(state.get("skipped_urls", []))
+    result.prefixes, result.urls, result.skipped_urls = prefixes, urls, skipped
+    if not prefixes and not urls:
+        raise SdwanError("the selection produced no IPv4 prefixes and no URLs; refusing to continue")
 
-    prefix_payload = data_prefix_payload(settings.prefix_list_name, prefixes)
-    if existing_prefix is None:
-        result.changes.append(f"create data-prefix {settings.prefix_list_name} ({len(prefixes)} prefixes)")
-        prefix_id = PLACEHOLDER_ID if dry_run else api.create_parcel(
-            "policy-object", object_profile, "data-prefix", prefix_payload)
-    else:
-        prefix_id = existing_prefix["parcelId"]
-        if not payload_matches(existing_prefix["payload"], prefix_payload):
-            added = sorted(set(prefixes) - set(existing_prefixes or []))
-            removed = sorted(set(existing_prefixes or []) - set(prefixes))
-            result.changes.append(
-                f"update data-prefix {settings.prefix_list_name} (+{len(added)} -{len(removed)})")
-            for p in added:
-                log.info("  + %s", p)
-            for p in removed:
-                log.info("  - %s", p)
+    deploy_changes: list[str] = []
+
+    # --- data-prefix ---------------------------------------------------------------------
+    prefix_id: str | None = None
+    if prefixes:
+        prefix_payload = data_prefix_payload(settings.prefix_list_name, prefixes)
+        if existing_prefix is None:
+            deploy_changes.append(f"create data-prefix {settings.prefix_list_name} ({len(prefixes)} prefixes)")
+            prefix_id = PLACEHOLDER_ID if dry_run else api.create_parcel(
+                "policy-object", object_profile, "data-prefix", prefix_payload)
+        else:
+            prefix_id = existing_prefix["parcelId"]
+            if not payload_matches(existing_prefix["payload"], prefix_payload):
+                added = sorted(set(prefixes) - set(existing_prefixes))
+                removed = sorted(set(existing_prefixes) - set(prefixes))
+                deploy_changes.append(
+                    f"update data-prefix {settings.prefix_list_name} (+{len(added)} -{len(removed)})")
+                _log_diff("prefixes", added, removed)
+                if not dry_run:
+                    api.update_parcel("policy-object", object_profile, "data-prefix", prefix_id, prefix_payload)
+    elif existing_prefix is not None:
+        log.info("IP prefixes are not selected; data-prefix %s is left unused", settings.prefix_list_name)
+
+    # --- custom application (URLs) and its application list ------------------------------
+    app_list_id: str | None = None
+    custom_app_id = state.get("custom_app_id", "")
+    info_changes: list[str] = []
+    if urls:
+        full_name = settings.custom_app_full_name
+        if existing_app is None:
+            info_changes.append(f"create custom application {full_name} ({len(urls)} URLs)")
             if not dry_run:
-                api.update_parcel("policy-object", object_profile, "data-prefix", prefix_id, prefix_payload)
+                custom_app_id = api.save_custom_app(full_name, urls, None)
+                # Remember ownership right away so a later failure does not orphan the app.
+                state["custom_app_id"] = custom_app_id
+                store.save(state)
+        else:
+            custom_app_id = existing_app["appId"]
+            if existing_urls != urls:
+                added = sorted(set(urls) - set(existing_urls))
+                removed = sorted(set(existing_urls) - set(urls))
+                info_changes.append(f"update custom application {full_name} (+{len(added)} -{len(removed)})")
+                _log_diff("URLs", added, removed)
+                if not dry_run:
+                    api.save_custom_app(full_name, urls, custom_app_id)
 
+        list_payload = app_list_payload(settings.app_list_name, full_name)
+        if existing_app_list is None:
+            deploy_changes.append(f"create application list {settings.app_list_name}")
+            app_list_id = PLACEHOLDER_ID if dry_run else api.create_parcel(
+                "policy-object", object_profile, "app-list", list_payload)
+        else:
+            app_list_id = existing_app_list["parcelId"]
+            if not payload_matches(existing_app_list["payload"], list_payload):
+                deploy_changes.append(f"update application list {settings.app_list_name}")
+                if not dry_run:
+                    api.update_parcel("policy-object", object_profile, "app-list", app_list_id, list_payload)
+    elif selection.wants_urls is False and state.get("custom_app_id"):
+        log.info("URLs are not selected; custom application %s is left unused", settings.custom_app_full_name)
+
+    # --- traffic policy ------------------------------------------------------------------
     site_uuids: list[str] = []
     if settings.restrict_to_target_sites:
         site_uuids = sorted(api.site_uuids({str(t.get("site-id")) for t in targets}).values())
 
     tp_payload = traffic_policy_payload(
-        settings.traffic_policy_name, settings.service_vpns, prefix_id, site_uuids,
+        settings.traffic_policy_name, settings.service_vpns, prefix_id, app_list_id, site_uuids,
         settings.nat_fallback, settings.dia_interfaces)
     existing_tp = api.find_parcel("application-priority", app_profile, "traffic-policy",
                                   settings.traffic_policy_name)
+    ensure_managed(existing_tp, "traffic policy", settings.traffic_policy_name, settings.adopt_existing)
     if existing_tp is None:
-        result.changes.append(f"create traffic-policy {settings.traffic_policy_name}")
+        deploy_changes.append(f"create traffic-policy {settings.traffic_policy_name}")
         if not dry_run:
             api.create_parcel("application-priority", app_profile, "traffic-policy", tp_payload)
     elif not payload_matches(existing_tp["payload"], tp_payload):
-        result.changes.append(f"update traffic-policy {settings.traffic_policy_name}")
+        deploy_changes.append(f"update traffic-policy {settings.traffic_policy_name}")
         if not dry_run:
             api.update_parcel("application-priority", app_profile, "traffic-policy",
                               existing_tp["parcelId"], tp_payload)
 
+    result.changes = info_changes + deploy_changes
     current = fingerprint(prefixes, tp_payload, target_ids)
-    need_deploy = force or bool(result.changes) or state.get("deployed_fingerprint") != current
+    need_deploy = force or bool(deploy_changes) or state.get("deployed_fingerprint") != current
     stale = [t.get("host-name") for t in targets if str(t.get("policyGroupUpToDate")).lower() == "false"]
 
-    new_state = dict(state, client_request_id=client_request_id, last_checked=_now())
+    recorded = dict(
+        state, client_request_id=client_request_id, last_checked=_now(), ms365_version=version,
+        selection_signature=signature, prefixes=prefixes, urls=urls, skipped_urls=skipped,
+        custom_app_id=custom_app_id)
     if not need_deploy:
         if stale:
             log.warning("no MS365 change, but %s are not up to date with %s (changes made outside this tool)",
                         ", ".join(stale), settings.policy_group)
-        log.info("no change; nothing to do")
+        if info_changes:
+            for change in info_changes:
+                log.info("done: %s (applied by SD-AVC; no policy deploy needed)", change)
+        else:
+            log.info("no change; nothing to do")
         if not dry_run:
-            store.save(dict(new_state, ms365_version=version, selection=selection))
+            store.save(recorded)
         return result
 
-    if not result.changes:
+    if not deploy_changes:
         result.changes.append("deploy (objects already current, last deploy not recorded)")
     for change in result.changes:
         log.info("plan: %s", change)
@@ -211,11 +315,11 @@ def run_sync(settings: Settings, api: SdwanApi, ms_factory, store: StateStore,
     failed = [r for r in rows if str(r.get("statusId") or r.get("status", "")).lower() != SUCCESS]
     if failed:
         detail = "; ".join(f"{r.get('host-name', r.get('deviceID', '?'))}: {r.get('status')}" for r in failed)
-        store.save(new_state)
+        store.save(dict(state, client_request_id=client_request_id, last_checked=_now(),
+                        custom_app_id=custom_app_id))
         raise SdwanError(f"deploy {task_id} failed: {detail}")
 
     result.deployed = True
     log.info("deploy succeeded on %s", ", ".join(r.get("host-name", r.get("deviceID", "?")) for r in rows))
-    store.save(dict(new_state, ms365_version=version, selection=selection, prefixes=prefixes,
-                    deployed_fingerprint=current, last_deployed=_now(), last_task_id=task_id))
+    store.save(dict(recorded, deployed_fingerprint=current, last_deployed=_now(), last_task_id=task_id))
     return result

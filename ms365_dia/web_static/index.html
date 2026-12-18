@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="__CSRF_TOKEN__">
+  <title>MS365 DIA 設定</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header>
+    <h1>MS365 DIA 設定</h1>
+    <p class="sub">Microsoft 365 の宛先のうち、何を SD-WAN の DIA（NAT use-vpn 0）に載せるかを選びます。</p>
+  </header>
+
+  <main>
+    <section id="target" class="card">
+      <h2>反映先</h2>
+      <dl id="target-info"></dl>
+    </section>
+
+    <section class="card">
+      <h2>1. 取り込む範囲</h2>
+      <div class="modes">
+        <label><input type="radio" name="mode" value="all"> <strong>すべて取り込む</strong>
+          <span class="hint">Microsoft が公開する IPv4 プレフィックスと URL をすべて対象にします。新しいアプリが増えても自動で入ります。</span></label>
+        <label><input type="radio" name="mode" value="subset"> <strong>一部だけ取り込む</strong>
+          <span class="hint">下の表で、アプリ名ごとに IP と URL を ON/OFF します。表にないものは入りません。</span></label>
+      </div>
+      <p id="catalog-info" class="hint"></p>
+    </section>
+
+    <section id="subset-card" class="card">
+      <h2>2. アプリごとの ON/OFF</h2>
+      <div class="toolbar">
+        <button type="button" id="all-ip-on">IPをすべてON</button>
+        <button type="button" id="all-ip-off">IPをすべてOFF</button>
+        <button type="button" id="all-url-on">URLをすべてON</button>
+        <button type="button" id="all-url-off">URLをすべてOFF</button>
+        <button type="button" id="reload-catalog">Microsoft から再取得</button>
+      </div>
+      <p class="hint">IP と URL は別々に選べます。URL は SD-WAN のカスタムアプリケーションとして登録されます（IP が公開されていないアプリは URL のみです）。</p>
+      <div id="groups"></div>
+    </section>
+
+    <section class="card">
+      <h2>3. 追加指定（任意）</h2>
+      <div class="extras">
+        <label>追加の IPv4 プレフィックス（1 行に 1 つ）<textarea id="extra-prefixes" rows="3" spellcheck="false"></textarea></label>
+        <label>追加の URL（1 行に 1 つ。先頭のワイルドカードのみ可: <code>*.example.com</code>）<textarea id="extra-urls" rows="3" spellcheck="false"></textarea></label>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>4. 結果の見込み</h2>
+      <p id="summary" class="summary">計算中…</p>
+      <details><summary>IPv4 プレフィックス一覧</summary><pre id="prefix-list"></pre></details>
+      <details><summary>URL 一覧</summary><pre id="url-list"></pre></details>
+      <details id="skipped-box" hidden><summary>取り込めない URL</summary><pre id="skipped-list"></pre></details>
+    </section>
+
+    <section class="card">
+      <h2>5. 実行</h2>
+      <div id="names" class="names"></div>
+      <div class="toolbar">
+        <button type="button" id="save">選択を保存</button>
+        <button type="button" id="check-names">名前の重複チェック</button>
+        <button type="button" id="dry-run">試行（変更しない）</button>
+        <button type="button" id="apply" class="primary">保存して適用（デプロイ）</button>
+        <button type="button" id="force" class="danger">強制再デプロイ</button>
+      </div>
+      <p id="status" class="status" role="status"></p>
+      <pre id="log" class="log" aria-live="polite"></pre>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

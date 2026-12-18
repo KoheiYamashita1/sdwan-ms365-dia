@@ -2,6 +2,7 @@
 *.env
 !sample.env
 state/
+config/selection.json
 output/
 logs/
 *.pem
