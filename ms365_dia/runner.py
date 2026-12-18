@@ -6,7 +6,7 @@ import fcntl
 import json
 import logging
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -40,8 +40,15 @@ class Busy(RuntimeError):
 
 @contextmanager
 def run_lock(settings: Settings) -> Iterator[None]:
-    settings.state_file.parent.mkdir(parents=True, exist_ok=True)
-    with settings.state_file.with_suffix(".lock").open("w") as handle:
+    with state_lock(settings.state_file):
+        yield
+
+
+@contextmanager
+def state_lock(state_file: Path) -> Iterator[None]:
+    """The lock shared by syncs and by saving settings, so a run never sees half-saved settings."""
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    with state_file.with_suffix(".lock").open("w") as handle:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
@@ -138,12 +145,20 @@ def run_kind(dry_run: bool, force: bool) -> str:
 
 
 def execute_sync(settings: Settings, dry_run: bool = False, force: bool = False,
-                 selection: Selection | None = None, trigger: str = "cli", source: str = "live") -> SyncResult:
+                 selection: Selection | None = None, trigger: str = "cli", source: str = "live",
+                 reload: Callable[[], Settings] | None = None) -> SyncResult:
     """Log in, run one sync, log out, and record it in the run history.
 
-    Raises SdwanError, VManageError, SelectionError, or Busy (Busy is not recorded).
+    `reload` reads the settings again once the lock is held, so a save that was in
+    progress is seen whole. Raises SdwanError, VManageError, SelectionError, or Busy
+    (Busy is not recorded).
     """
     with run_lock(settings):
+        if reload is not None:
+            fresh = reload()
+            if fresh.state_file != settings.state_file:
+                raise ConfigError("STATE_FILE changed while starting; run again")
+            settings = fresh
         with history_for(settings).record(trigger, run_kind(dry_run, force)) as run:
             run.source = source
             selection = selection or load_selection(settings)

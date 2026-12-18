@@ -80,10 +80,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         execute_sync(settings, dry_run=args.dry_run, force=args.force, trigger=args.trigger,
-                     source=args.source)
+                     source=args.source, reload=lambda: load_settings(load_environment(env_file)))
     except Busy:
         log.warning("another run is in progress; skipping")
         return EXIT_OK
+    except ConfigError as exc:
+        log.error("configuration error: %s", exc)
+        return EXIT_CONFIG
     except SelectionError as exc:
         log.error("selection error: %s", exc)
         return EXIT_CONFIG

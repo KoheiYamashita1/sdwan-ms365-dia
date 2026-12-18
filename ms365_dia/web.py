@@ -42,7 +42,9 @@ from .config import (
     load_web_options,
     split_list,
     validate_manager_url,
+    render_env_file,
     write_env_file,
+    write_env_text,
 )
 from .history import History
 from .ms365 import EndpointSet
@@ -54,6 +56,7 @@ from .runner import (
     fetch_and_save,
     ms365_instance_of,
     snapshots_for,
+    state_lock,
     test_connection,
 )
 from .schedule import ACTIONS, INTERVALS, Job as ScheduleJob, ScheduleError, cron_line, scheduler_for_platform
@@ -87,11 +90,11 @@ ASSETS = {
 }
 MAX_BODY = 256 * 1024
 MAX_LOG_LINES = 3000
-SOURCE_RE = re.compile(r"^(live|latest|\d{8}T\d{6}Z-[A-Za-z0-9]{1,20})$")
+SOURCE_RE = re.compile(r"^(live|latest|\d{8}T\d{6}Z-[A-Za-z0-9]{1,20})\Z")
 RUN_KINDS = {"dry_run": (True, False), "apply": (False, False), "force": (False, True)}
 TARGET_KEYS = ("POLICY_GROUP_NAME", "TARGET_DEVICES", "TRAFFIC_POLICY_MODE", "TRAFFIC_POLICY_NAME",
                "SERVICE_VPNS", "RESTRICT_TO_TARGET_SITES", "NAT_FALLBACK", "DIA_INTERFACES")
-INTERFACE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9/.:-]{0,63}$")
+INTERFACE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9/.:-]{0,63}\Z")
 FALSE_WORDS = ("0", "false", "no", "off")
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
        "img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
@@ -329,7 +332,8 @@ class AppState:
         handler = JobLogHandler(job.lines)
         log.addHandler(handler)
         try:
-            result = execute_sync(settings, dry_run=dry_run, force=force, trigger="web", source=job.source)
+            result = execute_sync(settings, dry_run=dry_run, force=force, trigger="web", source=job.source,
+                                  reload=self.settings)
             job.ok, job.changes, job.deployed = True, result.changes, result.deployed
         except Busy:
             job.ok, job.error = False, "別の実行（定期実行など）が進行中です。終わってから再実行してください。"
@@ -674,20 +678,25 @@ class Handler(BaseHTTPRequestHandler):
         updates, selection = self._proposed(body)
         if not updates and selection is None:
             raise ValueError("nothing to save: send target and/or selection")
+        env_text = render_env_file(self.app.env_file, updates) if updates else None
         path = self.app.options.selection_file
-        previous = path.read_bytes() if path.is_file() else None
-        if selection is not None:
-            save_selection(path, selection)
         try:
-            if updates:
-                write_env_file(self.app.env_file, updates)
-        except OSError:
-            if selection is not None:
-                if previous is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    path.write_bytes(previous)
-            raise
+            with state_lock(self.app.options.state_file):
+                previous = path.read_bytes() if path.is_file() else None
+                if selection is not None:
+                    save_selection(path, selection)
+                try:
+                    if env_text is not None:
+                        write_env_text(self.app.env_file, env_text)
+                except BaseException:
+                    if selection is not None:
+                        if previous is None:
+                            path.unlink(missing_ok=True)
+                        else:
+                            path.write_bytes(previous)
+                    raise
+        except Busy as exc:
+            raise Busy("実行中のため保存できません。実行が終わってから保存してください。") from exc
         return {"saved": True, "target": self.get_target({}), "overrides": self.app.overrides()}
 
     def post_preview(self, body: dict) -> dict:

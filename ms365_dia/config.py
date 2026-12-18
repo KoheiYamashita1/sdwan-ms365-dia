@@ -17,13 +17,13 @@ from urllib.parse import urlparse
 VALID_CATEGORIES = ("Optimize", "Allow", "Default")
 VALID_INSTANCES = ("Worldwide", "China", "USGovDoD", "USGovGCCHigh")
 VALID_SERVICE_AREAS = ("Common", "Exchange", "SharePoint", "MicrosoftTeams", "Skype")
-OBJECT_NAME_RE = re.compile(r'^[^&<>! "]{1,32}$')
-CUSTOM_APP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,55}$")
+OBJECT_NAME_RE = re.compile(r'^[^&<>!"\s]{1,32}\Z')
+CUSTOM_APP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,55}\Z")
 CUSTOM_APP_SUFFIX = "-Custom"
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 POLICY_MODES = ("dedicated", "existing")
 CONNECTION_KEYS = ("VMANAGE_URL", "VMANAGE_USERNAME", "VMANAGE_PASSWORD")
-_SAFE_ENV_VALUE_RE = re.compile(r"^[A-Za-z0-9_./:,@+=-]*$")
+_SAFE_ENV_VALUE_RE = re.compile(r"^[A-Za-z0-9_./:,@+=-]*\Z")
 _ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
 
@@ -59,8 +59,8 @@ def _quote_env_value(value: str) -> str:
     return f"'{value}'"
 
 
-def write_env_file(path: Path, updates: dict[str, str]) -> None:
-    """Set keys in a .env file, keeping comments and other lines; the file stays mode 600."""
+def render_env_file(path: Path, updates: dict[str, str]) -> str:
+    """The .env text with these keys set, keeping comments and other lines; raises ConfigError."""
     lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
     pending = dict(updates)
     out = []
@@ -75,11 +75,20 @@ def write_env_file(path: Path, updates: dict[str, str]) -> None:
         if out and out[-1].strip():
             out.append("")
         out.extend(f"{key}={_quote_env_value(value)}" for key, value in pending.items())
+    return "\n".join(out) + "\n"
+
+
+def write_env_file(path: Path, updates: dict[str, str]) -> None:
+    """Set keys in a .env file, keeping comments and other lines; the file stays mode 600."""
+    write_env_text(path, render_env_file(path, updates))
+
+
+def write_env_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write("\n".join(out) + "\n")
+        handle.write(text)
     os.chmod(tmp, 0o600)
     tmp.replace(path)
 

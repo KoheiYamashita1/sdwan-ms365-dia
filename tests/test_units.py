@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from ms365_dia.config import ConfigError, load_settings, parse_env_file, write_env_file
 from ms365_dia.history import History
@@ -16,6 +17,7 @@ from ms365_dia.policy import (
     payload_matches,
     traffic_policy_payload,
 )
+from ms365_dia import runner
 from ms365_dia.schedule import Job, LaunchdScheduler, ScheduleError, cron_line
 from ms365_dia.snapshots import SnapshotError, SnapshotStore, diff_endpoint_sets, diff_lists
 
@@ -75,6 +77,22 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             with self.assertRaises(ConfigError):
                 write_env_file(path, {"A": "two\nlines"})
+
+
+class ExecuteSyncTest(unittest.TestCase):
+    def test_settings_are_read_again_once_the_lock_is_held(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(REQUIRED, STATE_FILE=str(Path(tmp) / "state.json"), SELECTION_FILE=str(Path(tmp) / "sel.json"))
+            old, new = load_settings(env), load_settings(dict(env, TRAFFIC_POLICY_NAME="Other"))
+            with mock.patch.object(runner, "manager_session"), mock.patch.object(runner, "source_factory"), \
+                    mock.patch.object(runner, "run_sync", return_value=runner.SyncResult()) as run_sync:
+                runner.execute_sync(old, dry_run=True, reload=lambda: new)
+            self.assertEqual(run_sync.call_args[0][0].traffic_policy_name, "Other")
+
+    def test_names_cannot_contain_line_breaks_or_spaces(self) -> None:
+        for name in ("MS365\nDIA", "MS365 DIA", "MS365\tDIA"):
+            with self.assertRaises(ConfigError, msg=repr(name)):
+                load_settings(dict(REQUIRED, TRAFFIC_POLICY_NAME=name))
 
 
 class Ms365Test(unittest.TestCase):

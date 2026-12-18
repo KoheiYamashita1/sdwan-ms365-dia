@@ -30,6 +30,8 @@ class FakeManager:
         self.builtin_apps = ["office365", "webex"]
         self.apply_delay = 1  # listings before a new custom app reports "Created"
         self.get_overrides: dict[str, object] = {}
+        self.extra_devices: list[dict] = []  # more devices associated with the policy group
+        self.deploy_bodies: list[object] = []
 
     def _profile(self, path: str) -> tuple[str, str] | None:
         prefix = "/dataservice/v1/feature-profile/sdwan/"
@@ -48,7 +50,8 @@ class FakeManager:
             ]}]
         if path == f"/dataservice/v1/policy-group/{GROUP_ID}/device/associate":
             return {"devices": [{"id": DEVICE_ID, "host-name": "BR2", "deviceIP": "192.0.2.2",
-                                 "site-id": "2", "policyGroupUpToDate": self.up_to_date}]}
+                                 "site-id": "2", "policyGroupUpToDate": self.up_to_date}]
+                    + copy.deepcopy(self.extra_devices)}
         if path == "/dataservice/v1/network-hierarchy":
             return [{"id": "root", "name": "Global", "data": {"label": "GLOBAL"}},
                     {"uuid": SITE_UUID, "name": "SITE_2", "data": {"label": "SITE", "hierarchyId": {"siteId": 2}}}]
@@ -101,6 +104,7 @@ class FakeManager:
                                      "_pending": self.apply_delay})
             return {"taskId": "task-1"}
         if path.endswith("/device/deploy"):
+            self.deploy_bodies.append(copy.deepcopy(body))
             self.up_to_date = "True"
             return {"parentTaskId": "deploy_policy_group-1"}
         profile_type, _ = self._profile(path)

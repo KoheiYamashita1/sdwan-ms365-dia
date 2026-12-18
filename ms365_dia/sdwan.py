@@ -27,9 +27,11 @@ class SdwanError(RuntimeError):
 
 
 def custom_app_status(app: dict) -> str:
-    """`ok`, `failed`, or `pending` for a custom application's SD-AVC status."""
-    status = str(app.get("sdavcStatus", "")).strip().lower()
-    if not status or status in CUSTOM_APP_OK:
+    """`ok`, `failed`, `pending`, or `unknown` (no status reported) for a custom application."""
+    status = str(app.get("sdavcStatus") or "").strip().lower()
+    if not status:
+        return "unknown"
+    if status in CUSTOM_APP_OK:
         return "ok"
     if "fail" in status or "error" in status:
         return "failed"

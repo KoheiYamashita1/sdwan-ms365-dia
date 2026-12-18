@@ -151,6 +151,31 @@ def check_traffic_policy(settings: Settings, existing_tp: dict | None) -> None:
         ensure_managed(existing_tp, "traffic policy", settings.traffic_policy_name, settings.adopt_existing)
 
 
+def deploy_plan(settings: Settings, group_id: str, target_ids: list[str],
+                prefixes: list[str], urls: list[str]) -> dict:
+    """Where and what this run deploys; a pending deploy is only retried for the same plan."""
+    return {
+        "manager": settings.vmanage_url,
+        "policy_group": group_id,
+        "devices": sorted(target_ids),
+        "prefixes": sorted(prefixes),
+        "urls": sorted(urls),
+        "policy": {
+            "mode": settings.traffic_policy_mode, "name": settings.traffic_policy_name,
+            "service_vpns": sorted(settings.service_vpns), "nat_fallback": settings.nat_fallback,
+            "dia_interfaces": list(settings.dia_interfaces),
+            "restrict_to_target_sites": settings.restrict_to_target_sites,
+            "objects": [settings.prefix_list_name, settings.app_list_name, settings.custom_app_full_name],
+        },
+    }
+
+
+def plan_differences(old: dict, new: dict) -> list[str]:
+    labels = {"manager": "SD-WAN Manager", "policy_group": "policy group", "devices": "target devices",
+              "prefixes": "IPv4 prefixes", "urls": "URLs", "policy": "traffic policy settings"}
+    return [label for key, label in labels.items() if old.get(key) != new.get(key)]
+
+
 class LiveSource:
     """Ask Microsoft now and save what was fetched as a snapshot."""
 
@@ -211,8 +236,7 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
     app_profile = api.profile_id(group, "application-priority")
     object_profile = api.profile_id(group, "policy-object")
 
-    associated_devices = api.associated_devices(group_id)
-    targets = resolve_targets(associated_devices, settings.target_devices, settings.policy_group)
+    targets = resolve_targets(api.associated_devices(group_id), settings.target_devices, settings.policy_group)
     target_ids = [t["id"] for t in targets]
     log.info("targets: %s", ", ".join(f"{t.get('host-name')} (site {t.get('site-id')})" for t in targets))
 
@@ -262,13 +286,30 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
     if not prefixes and not urls:
         raise SdwanError("the selection produced no IPv4 prefixes and no URLs; refusing to continue")
 
+    plan = deploy_plan(settings, group_id, target_ids, prefixes, urls)
+    pending = state.get("pending_deploy")
+    if pending:
+        differences = plan_differences(pending.get("plan", {}), plan)
+        if differences and not force:
+            raise SdwanError(
+                f"an earlier run wrote objects for {', '.join(pending.get('plan', {}).get('devices', [])) or '?'} "
+                f"but its deploy did not finish (since {pending.get('since')}); this run differs in: "
+                f"{', '.join(differences)}. Nothing was written. Run again with the earlier settings to finish "
+                "that deploy, or run with --force (web UI: 強制再デプロイ) to deploy the current settings "
+                "and drop it")
+        if differences:
+            log.warning("dropping the unfinished deploy of an earlier run (differs in: %s); deploying the current "
+                        "settings instead", ", ".join(differences))
+            state.pop("pending_deploy")
+            pending = None
+
     deploy_changes: list[str] = []
 
     def before_deploy_write(change: str) -> None:
         """Remember that our own write still needs a deploy, so a failed deploy is retried."""
-        pending = state.setdefault("pending_deploy", {"since": _now(), "devices": target_ids, "changes": []})
-        pending["devices"] = sorted(set(pending["devices"]) | set(target_ids))
-        pending["changes"].append(change)
+        marker = state.setdefault("pending_deploy", {"since": _now(), "changes": []})
+        marker["plan"] = plan
+        marker["changes"].append(change)
         store.save(state)
 
     # --- data-prefix ---------------------------------------------------------------------
@@ -325,7 +366,7 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
                         f"re-apply custom application {full_name} (SD-AVC status {existing_app.get('sdavcStatus')})")
                     if not dry_run:
                         api.save_custom_app(full_name, urls, custom_app_id)
-                elif status == "pending" and not dry_run:
+                elif status in ("pending", "unknown") and not dry_run:
                     log.info("custom application %s is still being applied (%s); waiting",
                              full_name, existing_app.get("sdavcStatus"))
                     api.wait_custom_app(full_name, urls, fail_fast=True)
@@ -375,7 +416,6 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
 
     result.changes = info_changes + deploy_changes
     current = fingerprint(prefixes, deployed_policy, target_ids)
-    pending = state.get("pending_deploy")
     need_deploy = force or bool(deploy_changes) or bool(pending) or state.get("deployed_fingerprint") != current
     stale = [t.get("host-name") for t in targets if str(t.get("policyGroupUpToDate")).lower() == "false"]
 
@@ -416,9 +456,7 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
         if settings.output_dir is not None:
             _save_preview(settings.output_dir, label, preview)
 
-    associated = {d["id"] for d in associated_devices}
-    deploy_ids = target_ids + sorted(set((pending or {}).get("devices", [])) & associated - set(target_ids))
-    task_id = api.deploy(group_id, deploy_ids)
+    task_id = api.deploy(group_id, target_ids)
     result.task_id = task_id
     log.info("deploy started: %s", task_id)
     rows = api.wait_for_task(task_id, settings.deploy_timeout)

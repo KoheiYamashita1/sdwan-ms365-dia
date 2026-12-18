@@ -146,6 +146,41 @@ class IpSyncTest(SyncTestBase):
         self.assertTrue(result.deployed)
         self.assertNotIn("pending_deploy", self.store.load())
 
+    def fail_first_deploy_then_add_br3(self) -> None:
+        self.manager.extra_devices = [{"id": "BR3-ID", "host-name": "BR3", "deviceIP": "192.0.2.3",
+                                       "site-id": "2", "policyGroupUpToDate": "True"}]
+        self.manager.deploy_status = "Failure"
+        with self.assertRaises(SdwanError):
+            self.run_once()
+        self.manager.deploy_status = "Success"
+
+    def test_unfinished_deploy_for_other_devices_stops_before_writing(self) -> None:
+        self.fail_first_deploy_then_add_br3()
+        writes, deploys = len(self.manager.writes), len(self.manager.deploy_bodies)
+        self.settings = self.settings_with(TARGET_DEVICES="BR3")
+        for dry_run in (True, False):
+            with self.assertRaisesRegex(SdwanError, "target devices"):
+                self.run_once(dry_run=dry_run)
+        self.assertEqual((len(self.manager.writes), len(self.manager.deploy_bodies)), (writes, deploys))
+        self.assertIn("pending_deploy", self.store.load())
+
+    def test_force_deploys_only_the_current_targets_and_drops_the_unfinished_deploy(self) -> None:
+        self.fail_first_deploy_then_add_br3()
+        self.settings = self.settings_with(TARGET_DEVICES="BR3")
+        result = self.run_once(force=True)
+        self.assertTrue(result.deployed)
+        self.assertEqual([d["id"] for d in self.manager.deploy_bodies[-1]["devices"]], ["BR3-ID"])
+        self.assertNotIn("pending_deploy", self.store.load())
+
+    def test_unfinished_deploy_with_other_content_stops(self) -> None:
+        self.manager.deploy_status = "Failure"
+        with self.assertRaises(SdwanError):
+            self.run_once()
+        self.manager.deploy_status = "Success"
+        self.settings = self.settings_with(NAT_FALLBACK="false")
+        with self.assertRaisesRegex(SdwanError, "traffic policy settings"):
+            self.run_once()
+
     def test_changes_made_by_others_alone_are_not_deployed(self) -> None:
         self.run_once()
         self.manager.up_to_date = "False"
@@ -291,6 +326,20 @@ class UrlSyncTest(SyncTestBase):
         self.assertEqual(result.changes, ["re-apply custom application MS365DIA-urls-Custom (SD-AVC status Failed)"])
         self.assertEqual(self.manager.custom_apps[0]["sdavcStatus"], "Successfully Updated")
         self.assertFalse(result.deployed)
+
+    def test_custom_app_without_a_status_is_not_taken_as_applied(self) -> None:
+        find = self.api.find_custom_app
+
+        def without_status(name):
+            app = find(name)
+            if app:
+                app.pop("sdavcStatus", None)
+            return app
+        self.api.find_custom_app = without_status
+        self.api._clock = iter(range(0, 10000, 200)).__next__
+        with self.assertRaisesRegex(SdwanError, "was not applied"):
+            self.run_once(Selection(mode="all"))
+        self.assertEqual(self.manager.deploy_bodies, [])
 
     def test_custom_app_still_processing_is_waited_for(self) -> None:
         self.run_once()

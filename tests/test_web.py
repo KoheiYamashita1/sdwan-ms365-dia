@@ -11,7 +11,15 @@ from ms365_dia import web
 from ms365_dia.config import ConfigError, load_settings, parse_env_file, write_env_file
 from ms365_dia.ms365 import parse_endpoint_sets
 from ms365_dia.schedule import LaunchdScheduler
-from ms365_dia.selection import Selection, SelectionError, apply_selection, load_selection_at, url_is_supported
+from ms365_dia.runner import Busy, run_lock
+from ms365_dia.selection import (
+    Selection,
+    SelectionError,
+    apply_selection,
+    load_selection_at,
+    save_selection,
+    url_is_supported,
+)
 from ms365_dia.sync import SyncResult
 from ms365_dia.vmanage import VManageError
 from tests.test_sync import ENDPOINTS_V1, ENDPOINTS_V2, ENV
@@ -292,9 +300,51 @@ class SettingsTogetherTest(WebTestBase):
     def test_selection_is_rolled_back_when_env_cannot_be_written(self) -> None:
         self.write_discovery()
         self.save_snapshot()
-        with mock.patch.object(web, "write_env_file", side_effect=PermissionError("read-only")):
+        with mock.patch.object(web, "write_env_text", side_effect=PermissionError("read-only")):
             status, _ = self.post("/api/settings", {"target": self.base(), "selection": {"mode": "all"}})
         self.assertEqual(status, 502)
+        self.assertFalse(self.app.options.selection_file.exists())
+
+    def test_value_that_cannot_go_into_env_saves_nothing(self) -> None:
+        self.write_discovery()
+        self.save_snapshot()
+        save_selection(self.app.options.selection_file, Selection(mode="subset", ip_set_ids=[1]))
+        selection_before = self.app.options.selection_file.read_bytes()
+        env_before = self.env_file.read_text(encoding="utf-8")
+        for name in ("Line1\nLine2", "Tab\tName"):
+            status, _ = self.post("/api/settings", {"target": self.base(policyName=name), "selection": {"mode": "all"}})
+            self.assertEqual(status, 400, repr(name))
+        with mock.patch.object(web, "validate_target", return_value={"TRAFFIC_POLICY_NAME": "a\nb"}):
+            status, _ = self.post("/api/settings", {"target": self.base(), "selection": {"mode": "all"}})
+        self.assertEqual(status, 400, "a value .env cannot hold is refused before anything is written")
+        self.assertEqual(self.app.options.selection_file.read_bytes(), selection_before)
+        self.assertEqual(self.env_file.read_text(encoding="utf-8"), env_before)
+
+    def test_save_holds_the_run_lock(self) -> None:
+        self.write_discovery()
+        self.save_snapshot()
+        seen = []
+        original = web.write_env_text
+
+        def during_save(path, text):
+            try:
+                with run_lock(self.app.settings()):
+                    seen.append("a run got in during the save")
+            except Busy:
+                seen.append("busy")
+            original(path, text)
+        with mock.patch.object(web, "write_env_text", side_effect=during_save):
+            status, _ = self.post("/api/settings", {"target": self.base(policyName="Other"), "selection": {"mode": "all"}})
+        self.assertEqual((status, seen), (200, ["busy"]))
+
+    def test_save_while_a_run_is_in_progress_is_refused(self) -> None:
+        self.write_discovery()
+        self.save_snapshot()
+        env_before = self.env_file.read_text(encoding="utf-8")
+        with run_lock(self.app.settings()):
+            status, data = self.post("/api/settings", {"target": self.base(policyName="Other"), "selection": {"mode": "all"}})
+        self.assertEqual(status, 409, data)
+        self.assertEqual(self.env_file.read_text(encoding="utf-8"), env_before)
         self.assertFalse(self.app.options.selection_file.exists())
 
     def test_name_check_uses_page_values_and_saves_nothing(self) -> None:
@@ -386,7 +436,7 @@ class RunAndScheduleTest(WebTestBase):
         gate = threading.Event()
         seen = {}
 
-        def fake_execute(settings, dry_run=False, force=False, trigger="cli", source="live"):
+        def fake_execute(settings, dry_run=False, force=False, trigger="cli", source="live", reload=None):
             seen.update(dry_run=dry_run, trigger=trigger, source=source)
             web.log.info("working dry_run=%s", dry_run)
             gate.wait(5)
