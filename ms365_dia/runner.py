@@ -26,7 +26,7 @@ from .sdwan import SdwanApi, SdwanError
 from .selection import Selection, SelectionError, load_selection
 from .snapshots import Snapshot, SnapshotStore
 from .sync import LiveSource, SnapshotSource, StateStore, SyncResult, check_traffic_policy, ensure_managed, run_sync
-from .vmanage import VManageClient, VManageError
+from .vmanage import CloudVManageClient, VManageClient, VManageError
 
 log = logging.getLogger("ms365_dia")
 
@@ -61,15 +61,17 @@ def make_ms365(settings: Settings, client_request_id: str) -> Ms365Client:
     return Ms365Client(settings.ms365_instance, client_request_id, timeout=settings.http_timeout)
 
 
-def connection_of(settings: Settings) -> Connection:
-    return Connection(settings.vmanage_url, settings.vmanage_username, settings.vmanage_password,
-                      settings.vmanage_verify_ssl, settings.vmanage_ca_cert)
+def make_client(connection: Connection, timeout: int) -> VManageClient:
+    if connection.api_token is not None:
+        return CloudVManageClient(connection.api_token.value, connection.api_token.org, timeout=timeout,
+                                  login_stamp=connection.login_stamp)
+    return VManageClient(connection.url, connection.username, connection.password,
+                         verify_ssl=connection.verify_ssl, ca_cert=connection.ca_cert, timeout=timeout)
 
 
 @contextmanager
 def manager_session(connection: Connection, timeout: int = 60) -> Iterator[SdwanApi]:
-    client = VManageClient(connection.url, connection.username, connection.password,
-                           verify_ssl=connection.verify_ssl, ca_cert=connection.ca_cert, timeout=timeout)
+    client = make_client(connection, timeout)
     client.login()
     try:
         yield SdwanApi(client)
@@ -165,7 +167,7 @@ def execute_sync(settings: Settings, dry_run: bool = False, force: bool = False,
             run.source = source
             selection = selection or load_selection(settings)
             factory = source_factory(settings, source)
-            with manager_session(connection_of(settings), settings.http_timeout) as api:
+            with manager_session(settings.connection, settings.http_timeout) as api:
                 result = run_sync(settings, selection, api, factory, StateStore(settings.state_file),
                                   dry_run=dry_run, force=force)
             run.changes, run.deployed = result.changes, result.deployed
@@ -189,7 +191,7 @@ def check_names(settings: Settings, selection: Selection | None = None) -> list[
     """Read-only check that the configured names do not collide with existing objects."""
     selection = selection or load_selection(settings)
     state = StateStore(settings.state_file).load()
-    with manager_session(connection_of(settings), settings.http_timeout) as api:
+    with manager_session(settings.connection, settings.http_timeout) as api:
         group = api.find_policy_group(settings.policy_group)
         object_profile = api.profile_id(group, "policy-object")
         app_profile = api.profile_id(group, "application-priority")

@@ -9,12 +9,13 @@
     const where = t.mode === "existing" ? `既存の ${t.policyName} に追加` : `専用の ${t.policyName}（VPN ${t.serviceVpns.join(", ") || "—"}）`;
     return card("実行する内容", { right: h("a", { class: "btn", href: "/apply" }, "設定を変える") },
       status.ready ? null : notice("err", `設定が完了していません: ${status.missing}`),
+      status.targetProblem ? notice("warn", `保存済みの適用先が今の接続先と合いません: ${status.targetProblem}。設定適用ページで選び直してください。`) : null,
       h("dl", { class: "kv" },
         h("dt", {}, "Policy Group"), h("dd", {}, t.policyGroup || "—"),
         h("dt", {}, "デバイス"), h("dd", {}, t.devices.join(", ") || "—"),
         h("dt", {}, "ルールの追加先"), h("dd", {}, where),
         h("dt", {}, "取り込み範囲"), h("dd", {}, status.selectionSaved ? "保存済みの選択" : ".env の条件（IP のみ）"),
-        h("dt", {}, "vManage"), h("dd", {}, status.connection.url || "未設定"),
+        h("dt", {}, "vManage"), h("dd", {}, status.connection.mode === "cloud" ? `${status.connection.label || "未設定"}（クラウド版）` : status.connection.url || "未設定"),
         h("dt", {}, "保存済み MS365 データ"), h("dd", {}, snapshots.length ? `${snapshots.length} 件（最新 ${fmtTime(snapshots[0].fetchedAt)}）` : "なし")));
   }
 

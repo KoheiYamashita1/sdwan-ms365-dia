@@ -7,7 +7,7 @@ Security model
   * State-changing requests need the per-process CSRF token (sent in a header,
     never in a cookie) and, when the browser sends Origin, a matching origin.
   * Request bodies are capped; responses carry a strict Content-Security-Policy.
-  * The password is written to .env (mode 600) and never sent back to the browser.
+  * The password and the API token are written to .env (mode 600) and never sent back to the browser.
   * One job at a time, sharing the CLI's lock file.
 """
 
@@ -30,16 +30,21 @@ from urllib.parse import parse_qs, urlsplit
 
 from .config import (
     CONNECTION_KEYS,
+    LOGIN_MODES,
     OBJECT_NAME_RE,
     POLICY_MODES,
     ConfigError,
     Connection,
     Settings,
     WebOptions,
+    cloud_connection,
+    load_api_token,
     load_connection,
     load_environment,
     load_settings,
     load_web_options,
+    login_mode_of,
+    parse_api_token,
     split_list,
     validate_manager_url,
     render_env_file,
@@ -89,6 +94,7 @@ ASSETS = {
     "/static/schedule.js": "text/javascript; charset=utf-8",
 }
 MAX_BODY = 256 * 1024
+MAX_TOKEN_TEXT = 16 * 1024
 MAX_LOG_LINES = 3000
 SOURCE_RE = re.compile(r"^(live|latest|\d{8}T\d{6}Z-[A-Za-z0-9]{1,20})\Z")
 RUN_KINDS = {"dry_run": (True, False), "apply": (False, False), "force": (False, True)}
@@ -245,6 +251,18 @@ def validate_target(body: dict, discovery: dict) -> dict[str, str]:
     }
 
 
+def target_problem(target: dict, discovery: dict | None) -> str:
+    """Why the saved target does not fit the collected information, for example after switching Managers."""
+    if discovery is None or not target["policyGroup"]:
+        return ""
+    group = next((g for g in discovery["policyGroups"] if g["name"] == target["policyGroup"]), None)
+    if group is None:
+        return f"Policy Group {target['policyGroup']} が、収集した情報にありません"
+    known = {value for d in group["devices"] for value in (d["hostName"], d.get("systemIp"), d["id"]) if value}
+    missing = [name for name in target["devices"] if name not in known]
+    return f"デバイス {', '.join(missing)} が、Policy Group {group['name']} にありません" if missing else ""
+
+
 def _same_manager(env: dict[str, str], url: str, username: str) -> bool:
     """Whether the saved password belongs to this Manager URL and user."""
     def endpoint(value: str) -> tuple[str, int]:
@@ -299,7 +317,7 @@ class AppState:
         return json.loads(self.discovery_file.read_text(encoding="utf-8"))
 
     def overrides(self) -> list[str]:
-        keys = CONNECTION_KEYS + ("VMANAGE_VERIFY_SSL",) + TARGET_KEYS
+        keys = CONNECTION_KEYS + TARGET_KEYS
         return [k for k in keys if k in os.environ]
 
     def selection(self, env: dict[str, str]) -> Selection:
@@ -481,6 +499,32 @@ class Handler(BaseHTTPRequestHandler):
         except ConfigError:
             return False
 
+    def _connection_status(self, env: dict[str, str]) -> dict:
+        """What the pages show about the connection; never the password or the API token."""
+        try:
+            mode = login_mode_of(env)
+        except ConfigError:
+            mode = LOGIN_MODES[0]
+        token, token_error = None, ""
+        if env.get("VMANAGE_API_TOKEN", "").strip() or env.get("VMANAGE_API_TOKEN_FILE", "").strip():
+            try:
+                token = load_api_token(env)
+            except (ConfigError, OSError) as exc:
+                token_error = str(exc)
+        url = env.get("VMANAGE_URL", "")
+        return {
+            "configured": self._connection_configured(),
+            "mode": mode,
+            "label": (token.org if token else "") if mode == "cloud" else urlsplit(url).netloc,
+            "url": url,
+            "username": env.get("VMANAGE_USERNAME", ""),
+            "passwordSet": bool(env.get("VMANAGE_PASSWORD")),
+            "verifySsl": _env_flag(env, "VMANAGE_VERIFY_SSL", False),
+            "apiToken": {"org": token.org, "user": token.user,
+                         "expires": token.expires.isoformat() if token.expires else None} if token else None,
+            "apiTokenError": token_error,
+        }
+
     def _ready_settings(self) -> Settings:
         try:
             return self.app.settings()
@@ -495,21 +539,17 @@ class Handler(BaseHTTPRequestHandler):
         except ConfigError as exc:
             missing = str(exc)
         discovery = self.app.discovery() if self.app.discovery_file.is_file() else None
+        target = self.get_target({})
         job = self.app.job
         runs = History(self.app.state_dir).list(1)
         return {
             "envFile": str(self.app.env_file),
-            "connection": {
-                "configured": self._connection_configured(),
-                "url": env.get("VMANAGE_URL", ""),
-                "username": env.get("VMANAGE_USERNAME", ""),
-                "passwordSet": bool(env.get("VMANAGE_PASSWORD")),
-                "verifySsl": _env_flag(env, "VMANAGE_VERIFY_SSL", False),
-            },
+            "connection": self._connection_status(env),
             "overrides": self.app.overrides(),
             "ready": not missing,
             "missing": missing,
-            "target": self.get_target({}),
+            "target": target,
+            "targetProblem": target_problem(target, discovery),
             "selectionSaved": self.app.options.selection_file.is_file(),
             "discovery": {"collectedAt": discovery["collectedAt"], "managerVersion": discovery["managerVersion"]}
             if discovery else None,
@@ -638,9 +678,21 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     # -- POST handlers ------------------------------------------------------------------
-    def post_connection(self, body: dict) -> dict:
-        env = self.app.env()
-        started_with = {k: env.get(k, "") for k in CONNECTION_KEYS + ("VMANAGE_VERIFY_SSL",)}
+    def _cloud_connection(self, env: dict[str, str], body: dict) -> tuple[Connection, dict[str, str]]:
+        """The connection the page asks for, and the .env values that go with it."""
+        text = body.get("apiToken") or ""
+        if not isinstance(text, str) or len(text) > MAX_TOKEN_TEXT:
+            raise ValueError("invalid API token")
+        updates = {"VMANAGE_LOGIN_MODE": "cloud"}
+        if text.strip():
+            token = parse_api_token(text)
+            updates["VMANAGE_API_TOKEN"] = token.value
+        else:
+            token = load_api_token(env)
+        return cloud_connection(token, self.app.options.state_file), updates
+
+    @staticmethod
+    def _dedicated_connection(env: dict[str, str], body: dict) -> tuple[Connection, dict[str, str]]:
         url = validate_manager_url(str(body.get("url", "")))
         username = str(body.get("username", "")).strip()
         if not username or len(username) > 128:
@@ -656,13 +708,29 @@ class Handler(BaseHTTPRequestHandler):
             if not password:
                 raise ValueError("password is required")
         verify = _bool_of(body, "verifySsl", False)
-        try:
-            version = test_connection(Connection(url, username, password, verify))
-        except VManageError as exc:
-            raise ValueError(f"vManage に接続できませんでした: {exc}") from exc
-        updates = {"VMANAGE_URL": url, "VMANAGE_USERNAME": username, "VMANAGE_VERIFY_SSL": str(verify).lower()}
+        updates = {"VMANAGE_LOGIN_MODE": "dedicated", "VMANAGE_URL": url, "VMANAGE_USERNAME": username,
+                   "VMANAGE_VERIFY_SSL": str(verify).lower()}
         if new_password:
             updates["VMANAGE_PASSWORD"] = password
+        return Connection(url, username, password, verify), updates
+
+    def post_connection(self, body: dict) -> dict:
+        """Test the connection, then save it. The other login mode's saved values are kept."""
+        env = self.app.env()
+        started_with = {k: env.get(k, "") for k in CONNECTION_KEYS}
+        mode = body.get("mode", "dedicated")
+        if mode not in LOGIN_MODES:
+            raise ValueError(f"mode must be one of {', '.join(LOGIN_MODES)}")
+        build = self._cloud_connection if mode == "cloud" else self._dedicated_connection
+        connection, updates = build(env, body)
+        try:
+            previous = load_connection(env).manager_id
+        except ConfigError:
+            previous = ""
+        try:
+            version = test_connection(connection)
+        except VManageError as exc:
+            raise ValueError(f"vManage に接続できませんでした: {exc}") from exc
         try:
             with state_lock(self.app.options.state_file):
                 now = self.app.env()
@@ -672,7 +740,9 @@ class Handler(BaseHTTPRequestHandler):
                 write_env_file(self.app.env_file, updates)
         except Busy as exc:
             raise Busy("実行中のため保存できません。実行が終わってから保存してください。") from exc
-        return {"ok": True, "managerVersion": version, "overrides": self.app.overrides()}
+        return {"ok": True, "managerVersion": version, "overrides": self.app.overrides(),
+                "managerChanged": bool(previous) and previous != connection.manager_id,
+                "connection": self._connection_status(self.app.env())}
 
     def post_discover(self, _body: dict) -> dict:
         return discover_and_save(self.app.env(), trigger="web")

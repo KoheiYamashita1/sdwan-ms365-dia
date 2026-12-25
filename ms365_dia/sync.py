@@ -164,7 +164,7 @@ def deploy_plan(settings: Settings, group_id: str, targets: list[dict], site_uui
     before IPv6 support still compares equal.
     """
     plan = {
-        "manager": settings.vmanage_url,
+        "manager": settings.connection.manager_id,
         "policy_group": group_id,
         "devices": sorted(t["id"] for t in targets),
         "sites": {"ids": sorted({str(t.get("site-id")) for t in targets}), "uuids": sorted(site_uuids),
@@ -281,7 +281,7 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
             own_ipv6_list_ids.add(existing_ipv6_prefix["parcelId"])
         # The list an earlier run used still identifies its rule if IPV6_PREFIX_LIST_NAME changed since.
         recorded_list = state.get("ipv6_prefix_list") or {}
-        if (recorded_list.get("manager") == settings.vmanage_url and recorded_list.get("policy_group") == group_id
+        if (recorded_list.get("manager") == settings.connection.manager_id and recorded_list.get("policy_group") == group_id
                 and recorded_list.get("parcel_id") not in own_ipv6_list_ids):
             listed = next((p for p in api.parcels("policy-object", object_profile)
                            if p.get("parcelId") == recorded_list["parcel_id"]
@@ -436,7 +436,7 @@ def run_sync(settings: Settings, selection: Selection, api: SdwanApi, source_fac
         log.info("IPv6 is not selected; data-ipv6-prefix %s is left unused", settings.ipv6_prefix_list_name)
 
     if ipv6_prefix_id and not dry_run:
-        state["ipv6_prefix_list"] = {"manager": settings.vmanage_url, "policy_group": group_id,
+        state["ipv6_prefix_list"] = {"manager": settings.connection.manager_id, "policy_group": group_id,
                                      "parcel_id": ipv6_prefix_id, "name": settings.ipv6_prefix_list_name}
 
     # --- custom application (URLs) and its application list ------------------------------

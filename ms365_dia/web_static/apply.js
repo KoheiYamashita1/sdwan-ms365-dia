@@ -23,6 +23,30 @@
     return state.discovery && state.discovery.policyGroups.find((g) => g.name === state.target.policyGroup);
   }
 
+  // Saved values can name another Manager's objects (the connection was switched). They have no
+  // row on this page to untick, so drop them here and say so. Returns what was dropped.
+  function dropUnknownTarget() {
+    if (!state.discovery) return [];
+    const t = state.target;
+    const dropped = [];
+    const groups = state.discovery.policyGroups;
+    if (!groups.some((g) => g.name === t.policyGroup)) {
+      if (t.policyGroup) dropped.push(`Policy Group ${t.policyGroup}`);
+      t.policyGroup = (groups.find((g) => g.devices.some((d) => d.hostName)) || groups.find((g) => g.devices.length) || groups[0] || {}).name || "";
+    }
+    const group = selectedGroup();
+    const known = new Set((group ? group.devices : []).map((d) => d.hostName).filter(Boolean));
+    const gone = t.devices.filter((name) => !known.has(name));
+    if (gone.length) dropped.push(`デバイス ${gone.join(", ")}`);
+    t.devices = t.devices.filter((name) => known.has(name));
+    if (t.mode === "existing" && !(group && group.trafficPolicies.some((p) => p.name === t.policyName))) {
+      dropped.push(`Traffic Policy ${t.policyName}`);
+      t.mode = "dedicated";
+      t.policyName = "MS365_DIA";
+    }
+    return dropped;
+  }
+
   function vpnCandidates(group) {
     const discovery = state.discovery;
     const deviceIds = new Set(group.devices.filter((d) => state.target.devices.includes(d.hostName)).map((d) => d.id));
@@ -42,7 +66,6 @@
     }
     const t = state.target;
     const groups = state.discovery.policyGroups;
-    if (!groups.some((g) => g.name === t.policyGroup)) t.policyGroup = (groups.find((g) => g.devices.length) || groups[0] || {}).name || "";
     const group = selectedGroup();
 
     const groupOptions = h("div", { class: "options" }, ...groups.map((g) => {
@@ -65,14 +88,15 @@
 
     const edges = new Map(state.discovery.edges.map((e) => [e.id, e]));
     const deviceRows = group ? group.devices.map((d) => {
-      const box = h("input", { type: "checkbox", checked: t.devices.includes(d.hostName) });
+      const box = h("input", { type: "checkbox", checked: t.devices.includes(d.hostName), disabled: !d.hostName });
       box.addEventListener("change", () => {
         t.devices = box.checked ? [...new Set([...t.devices, d.hostName])] : t.devices.filter((x) => x !== d.hostName);
         renderWhere();
       });
       const edge = edges.get(d.id) || {};
-      return h("tr", {},
-        h("td", {}, h("label", { class: "check" }, box, h("b", {}, d.hostName))),
+      return h("tr", { class: d.hostName ? "" : "disabled" },
+        h("td", {}, h("label", { class: "check" }, box, h("b", {}, d.hostName || "（ホスト名なし）")),
+          d.hostName ? null : h("div", { class: "hint" }, `${d.id} はまだ立ち上がっていないため選べません。ルータが接続されたら情報を取り直してください。`)),
         h("td", { class: "mono" }, d.systemIp), h("td", {}, d.siteId), h("td", {}, edge.model || ""),
         h("td", {}, edge.reachability === "reachable" ? badge("reachable", "ok") : badge(edge.reachability || "?", "err")),
         h("td", {}, d.upToDate ? badge("最新", "ok") : badge("未反映の変更あり", "warn")));
@@ -420,7 +444,9 @@
     state.discovery = discovery;
     state.snapshots = snapshots.snapshots;
     const names = target.names;
+    const dropped = dropUnknownTarget();
     $("content").replaceChildren(
+      dropped.length ? notice("warn", `保存済みの適用先のうち、今の接続先にないものを外しました: ${dropped.join(" ／ ")}。適用先を選び直して保存してください。`) : "",
       card("適用先", { step: "1", sub: discovery ? `vManage の情報: ${fmtTime(discovery.collectedAt)} に収集` : "",
         right: h("a", { class: "btn", href: "/setup" }, "情報を取り直す") }, h("div", { id: "where" })),
       whatCard(),

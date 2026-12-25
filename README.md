@@ -39,6 +39,7 @@ python3 -m ms365_dia --web      # http://127.0.0.1:8765/ を開く（.env が空
 
 - SD-WAN Manager の URL・ユーザー・パスワードを入力すると、**ログインを試してから** `.env`（権限 600）に保存します。パスワードは画面に返しません。
 - 「vManage から収集する」で、Policy Group、関連付けられた WAN Edge、各 Traffic Policy（方向・VPN・ルール数）、Configuration Group のサービス VPN を集めます。**読み取りだけ**で、vManage の設定は変えません。
+- 接続情報の上の切り替えで、**専用コントローラ**（既定）と**クラウド版（共有）**を選べます。クラウド版では API トークンだけを入力します（[クラウド版コントローラ](#クラウド版コントローラ) を参照）。
 - 集めた Policy Group ごとに、Traffic Policy の方向と「NAT DIA のルールを追加できるか（service / all か）」を一覧で確認できます。
 
 #### 2. MS365 取得・一覧
@@ -155,11 +156,27 @@ vManage に既にあるアプリ名と重複すると不具合になるため、
 - SD-AVC の反映待ちで時間切れになっても、次回の実行で続きから進めます。ID が分からないまま終わった場合は、名前と URL が送った内容と完全に一致するときだけ自分のものとして扱います。
 - app-list・data-prefix・traffic policy も、このツールが作ったもの（説明文で判別）以外の同名オブジェクトは上書きしません。引き継ぎたいときだけ `ADOPT_EXISTING=true` にします。
 
+### クラウド版コントローラ
+
+シスコが運用する共有のコントローラ（Cloud-delivered Catalyst SD-WAN）には、ユーザー名とパスワードではなく API トークン（JWT）で接続します。手順は [Cisco SD-WAN Cloud（CDCS）コントローラと API](https://qiita.com/KoheiYamashita1/items/f177500d791f9a29e650) と同じです。
+
+<img src="docs/images/web-setup-cloud.png" alt="接続情報でクラウド版（共有）を選び、API トークンを入力する画面" width="700">
+
+1. SD-WAN Manager の右上のユーザー → My Profile → API token → Generate でトークンを発行する。
+2. 画面の「接続情報」で「クラウド版（共有）」を選び、トークン（または表示された JSON 全体）を貼り付けて「接続テストして保存」を押す。`.env` で設定するなら `VMANAGE_LOGIN_MODE=cloud` と、`VMANAGE_API_TOKEN` または `VMANAGE_API_TOKEN_FILE` を書く。
+
+- 組織名はトークンから読み取り、API ゲートウェイの場所は `ssp.sdwan.cisco.com` に問い合わせるので、どちらも入力は不要です。`VMANAGE_URL`・ユーザー名・パスワードは使いませんが、保存した値は残るので、いつでも専用コントローラに戻せます。
+- 短い間隔でログインを繰り返すと失敗することがあるため、**前回のログインから 5 秒以上空けます**（画面・CLI・定期実行で共通）。失敗したときは 5・10・20 秒と間隔を延ばしてやり直します。トークンや組織名が無効と返ってきたときは、やり直さずに止まります。
+- 実行中に認証が切れたときは、ログインし直して同じ呼び出しを 1 回だけ送り直します。API の呼び出しはレート制限（毎秒 5 件）に収まるよう間隔を空け、制限にかかったら待って送り直します。
+- 証明書は必ず検証します（`VMANAGE_VERIFY_SSL` は使いません）。ゲートウェイはインターネット上にあるので、通信は `HTTPS_PROXY` に従います。
+- 接続先を切り替えたら、「vManage から収集する」で集め直し、適用先を選び直してください。
+- 20.18.5 のクラウド環境で、ログイン、情報収集、名前の重複チェック、試行（読み取りだけ）を確認しています。**書き込みとデプロイは未検証です。** シスコのガイドには「REST API を使用した NAT 構成はサポートされていません」とあるので、最初は検証環境で確かめてください。
+
 ### Web UI の安全面
 
 - `127.0.0.1` などのループバックアドレスだけで待ち受けます（`WEB_HOST` にそれ以外を指定すると起動しません）。
 - Host ヘッダの検査（DNS rebinding 対策）、リクエストごとの CSRF トークン、Origin の検査、本文サイズの上限、厳格な Content-Security-Policy を入れています。
-- パスワードは `.env`（権限 600）に保存し、画面には返しません。接続先（ホスト・ポート）やユーザーを変えるときは、パスワードの再入力が必要です（保存済みのパスワードを別の接続先に送らないため）。接続テストの間に別の画面で接続情報が変わった場合は、上書きせずに知らせます。ただし、同じマシンの他のユーザーは同じポートに接続できます。共用マシンでは使わないでください。
+- パスワードと API トークンは `.env`（権限 600）に保存し、画面には返しません。接続先（ホスト・ポート）やユーザーを変えるときは、パスワードの再入力が必要です（保存済みのパスワードを別の接続先に送らないため）。接続テストの間に別の画面で接続情報が変わった場合は、上書きせずに知らせます。ただし、同じマシンの他のユーザーは同じポートに接続できます。共用マシンでは使わないでください。
 - 実行は同時に 1 件です。定期実行と重なった場合は、ロックで検出して画面に知らせます。
 
 ## 動作の流れ
@@ -221,7 +238,7 @@ data-policy data_service_<AppPriorityProfile>_SITE_<site-id>
 - 対象ルータの Configuration Group で、トランスポート（VPN 0）のインターフェースの NAT が有効なこと。
 - 専用ポリシーの場合、`SERVICE_VPNS` に指定するサービス VPN が Configuration Group に存在し、同じ Application Priority プロファイルの中に同じ VPN を方向 `service` / `all` で対象にする traffic policy が他にないこと（あると Manager が拒否します。その場合は既存ポリシーに追加する方式を使います）。
 - Python 3.10 以降。外部パッケージは不要です（標準ライブラリのみ）。
-- 実行ホストから `https://endpoints.office.com` と SD-WAN Manager に到達できること。Microsoft への通信は `HTTPS_PROXY` に従います。Manager への通信はプロキシを使いません。
+- 実行ホストから `https://endpoints.office.com` と SD-WAN Manager に到達できること。Microsoft への通信は `HTTPS_PROXY` に従います。専用コントローラへの通信はプロキシを使いません（クラウド版は `HTTPS_PROXY` に従います）。
 
 ## セットアップ
 
@@ -239,8 +256,10 @@ python3 -m ms365_dia --web   # 画面で接続情報・適用先・取り込む�
 
 | 変数 | 必須 | 既定値 | 説明 |
 | --- | --- | --- | --- |
-| `VMANAGE_URL` | ○ | | `https://host[:port]` |
-| `VMANAGE_USERNAME` / `VMANAGE_PASSWORD` | ○ | | Manager の API ユーザー |
+| `VMANAGE_LOGIN_MODE` | | `dedicated` | `dedicated`（専用コントローラ）または `cloud`（クラウド版） |
+| `VMANAGE_API_TOKEN` / `VMANAGE_API_TOKEN_FILE` | クラウド版 ○ | | API トークン、またはそれを書いたファイル（両方あればトークンを優先） |
+| `VMANAGE_URL` | 専用 ○ | | `https://host[:port]` |
+| `VMANAGE_USERNAME` / `VMANAGE_PASSWORD` | 専用 ○ | | Manager の API ユーザー |
 | `VMANAGE_VERIFY_SSL` | | `false` | 証明書エラーを無視する（自己署名向け）。`true` で検証 |
 | `VMANAGE_CA_CERT` | | | 検証時に使う CA / 証明書 PEM |
 | `POLICY_GROUP_NAME` | ○ | | 対象ルータが入っている Policy Group |

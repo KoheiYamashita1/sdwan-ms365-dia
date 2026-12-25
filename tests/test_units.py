@@ -1,13 +1,25 @@
+import base64
+import io
+import json
 import logging
 import plistlib
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 
-from ms365_dia.config import ConfigError, load_settings, parse_env_file, write_env_file
+from ms365_dia.config import (
+    ConfigError,
+    load_connection,
+    load_settings,
+    parse_api_token,
+    parse_env_file,
+    write_env_file,
+)
 from ms365_dia.history import History
 from ms365_dia.ms365 import Ms365Client, parse_endpoint_sets
 from ms365_dia.policy import (
@@ -20,7 +32,7 @@ from ms365_dia.policy import (
     payload_matches,
     traffic_policy_payload,
 )
-from ms365_dia import runner
+from ms365_dia import runner, vmanage
 from ms365_dia.schedule import Job, LaunchdScheduler, ScheduleError, cron_line
 from ms365_dia.snapshots import SnapshotError, SnapshotStore, diff_endpoint_sets, diff_lists
 
@@ -44,7 +56,7 @@ class ConfigTest(unittest.TestCase):
     def test_defaults(self) -> None:
         s = load_settings(REQUIRED)
         self.assertEqual(s.target_devices, ["BR1", "BR2"])
-        self.assertFalse(s.vmanage_verify_ssl)
+        self.assertFalse(s.connection.verify_ssl)
         self.assertEqual(s.ms365_categories, ["Optimize", "Allow"])
         self.assertTrue(s.restrict_to_target_sites)
         self.assertFalse(s.include_ipv6)
@@ -86,6 +98,177 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
             with self.assertRaises(ConfigError):
                 write_env_file(path, {"A": "two\nlines"})
+
+
+def make_token(**claims) -> str:
+    def part(data: dict) -> str:
+        return base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
+    body = {"sub": "user@example.com", "tenant": "example-org - 123456", "exp": 4102444800, **claims}
+    return f"{part({'alg': 'RS256'})}.{part({k: v for k, v in body.items() if v is not None})}.c2ln"
+
+
+class CloudConfigTest(unittest.TestCase):
+    def test_default_is_dedicated_and_ignores_the_token(self) -> None:
+        connection = load_connection(dict(REQUIRED, VMANAGE_API_TOKEN="broken"))
+        self.assertIsNone(connection.api_token)
+        self.assertEqual(connection.manager_id, REQUIRED["VMANAGE_URL"])
+        with self.assertRaisesRegex(ConfigError, "VMANAGE_LOGIN_MODE"):
+            load_connection(dict(REQUIRED, VMANAGE_LOGIN_MODE="saas"))
+
+    def test_cloud_needs_only_a_token_and_never_shows_it(self) -> None:
+        token = make_token()
+        env = {k: v for k, v in REQUIRED.items() if not k.startswith("VMANAGE_")}
+        with self.assertRaisesRegex(ConfigError, "VMANAGE_API_TOKEN"):
+            load_settings(dict(env, VMANAGE_LOGIN_MODE="cloud"))
+        settings = load_settings(dict(env, VMANAGE_LOGIN_MODE="cloud", VMANAGE_API_TOKEN=token))
+        self.assertEqual(settings.connection.manager_id, "cloud:example-org - 123456")
+        self.assertNotIn(token, repr(settings))
+        self.assertIsInstance(runner.make_client(settings.connection, 5), vmanage.CloudVManageClient)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "api_token.txt"
+            path.write_text(token + "\n", encoding="utf-8")
+            connection = load_connection({"VMANAGE_LOGIN_MODE": "cloud", "VMANAGE_API_TOKEN_FILE": str(path)})
+        self.assertEqual(connection.api_token.value, token)
+
+    def test_token_parsing(self) -> None:
+        token = make_token()
+        self.assertEqual(parse_api_token(json.dumps({"token": token, "aud": "vmanage"})).value, token)
+        for text, message in {"abc": "JWT", "{broken": "JSON", make_token(tenant=None): "tenant",
+                              make_token(exp=1): "expired", "a.!.c": "JWT"}.items():
+            with self.assertRaisesRegex(ConfigError, message):
+                parse_api_token(text)
+
+
+class FakeGateway:
+    """Stands in for the urllib opener; answers are taken in order, the last one repeats."""
+
+    def __init__(self, answers: dict[str, list]) -> None:
+        self.answers = answers
+        self.requests = []
+
+    def open(self, request, timeout=None):
+        self.requests.append(request)
+        queue = self.answers[request.selector]
+        answer = queue.pop(0) if len(queue) > 1 else queue[0]
+        if isinstance(answer, int):
+            body = json.dumps({"error": "x", "echo": TOKEN}).encode()
+            raise HTTPError(request.full_url, answer, "error", {}, io.BytesIO(body))
+        return io.BytesIO(answer.encode())
+
+    def paths(self) -> list[str]:
+        return [r.selector for r in self.requests]
+
+
+TOKEN = make_token()
+INFO, XSRF = "/ssp/api/v6/apigw/info/", "/dataservice/client/token"
+GATEWAY = json.dumps({"gateway_url": "gw.example.com"})
+
+
+class DedicatedClientTest(unittest.TestCase):
+    def test_login_and_calls_are_unchanged_by_the_cloud_mode(self) -> None:
+        client = runner.make_client(load_connection(REQUIRED), 5)
+        self.assertIs(type(client), vmanage.VManageClient)
+        client._opener = gateway = FakeGateway({"/j_security_check": [""], XSRF: ["xsrf"], "/dataservice/x": ["{}"],
+                                                "/logout?nocache=1": [""]})
+        client.login()
+        client.get("/dataservice/x")
+        client.logout()
+        self.assertEqual(gateway.paths(), ["/j_security_check", XSRF, "/dataservice/x", "/logout?nocache=1"])
+        self.assertEqual({r.host for r in gateway.requests}, {"manager.example.com"})
+        self.assertEqual(gateway.requests[0].data, b"j_username=user&j_password=not-a-real-password")
+        self.assertEqual(gateway.requests[2].get_header("X-xsrf-token"), "xsrf")
+        self.assertIsNone(gateway.requests[2].get_header("Authorization"))
+
+
+class CloudClientTest(unittest.TestCase):
+    def client(self, stamp: Path | None = None, **answers):
+        self.slept: list[float] = []
+        client = vmanage.CloudVManageClient(TOKEN, "example-org - 123456", login_stamp=stamp,
+                                            sleep=self.slept.append, clock=lambda: 0.0)
+        client._opener = FakeGateway({INFO: [GATEWAY], XSRF: ["xsrf"], **answers})
+        return client, client._opener
+
+    def long_waits(self) -> list[float]:
+        return [s for s in self.slept if s > vmanage.CLOUD_MIN_INTERVAL]
+
+    def test_login_finds_the_gateway_and_authenticates_calls(self) -> None:
+        client, gateway = self.client(**{"/dataservice/x": ["{}"]})
+        client.login()
+        client.get("/dataservice/x")
+        client.logout()
+        self.assertEqual(gateway.paths(), [INFO, XSRF, "/dataservice/x"], "logout must not end the token")
+        first, _, call = gateway.requests
+        self.assertEqual((first.host, first.get_header("Authorization")), ("ssp.sdwan.cisco.com", None))
+        self.assertEqual(json.loads(first.data),
+                         {"org": "example-org - 123456", "apikey": TOKEN, "is_redirect": False})
+        self.assertEqual((call.host, call.get_header("Authorization"), call.get_header("X-xsrf-token")),
+                         ("gw.example.com", f"Bearer {TOKEN}", "xsrf"))
+
+    def test_login_is_retried_with_growing_pauses(self) -> None:
+        client, gateway = self.client(**{XSRF: [401, "<html>login</html>", "xsrf"]})
+        client.login()
+        self.assertEqual(self.long_waits(), [5.0, 10.0])
+        self.assertEqual(gateway.paths(), [INFO, XSRF] * 3)
+        client, _ = self.client(**{XSRF: [503]})
+        with self.assertRaises(vmanage.VManageError) as caught:
+            client.login()
+        self.assertEqual(self.long_waits(), [5.0, 10.0, 20.0])
+        self.assertNotIn(TOKEN, caught.exception.body)
+
+    def test_a_refused_token_is_not_retried_or_repeated_in_the_error(self) -> None:
+        client, gateway = self.client(**{INFO: [400]})
+        with self.assertRaisesRegex(vmanage.VManageError, "refused the API token") as caught:
+            client.login()
+        self.assertEqual((gateway.paths(), self.long_waits()), ([INFO], []))
+        self.assertNotIn(TOKEN, str(caught.exception) + caught.exception.body)
+
+    def test_a_strange_gateway_never_gets_the_token(self) -> None:
+        for host in ("evil.example.com/x", "user@evil.example.com", "", None):
+            client, gateway = self.client(**{INFO: [json.dumps({"gateway_url": host})]})
+            with self.assertRaises(vmanage.VManageError):
+                client.login()
+            self.assertEqual(set(gateway.paths()), {INFO})
+
+    def test_refused_authentication_logs_in_again_once(self) -> None:
+        client, gateway = self.client(**{"/dataservice/x": [401, "{}"]})
+        client.login()
+        client.post("/dataservice/x", {})
+        self.assertEqual(gateway.paths(), [INFO, XSRF, "/dataservice/x"] * 2)
+        client, gateway = self.client(**{"/dataservice/x": [401]})
+        client.login()
+        with self.assertRaises(vmanage.VManageError):
+            client.get("/dataservice/x")
+        self.assertEqual(gateway.paths().count("/dataservice/x"), 2)
+
+    def test_writes_are_repeated_after_a_rate_limit_but_not_after_a_gateway_error(self) -> None:
+        client, gateway = self.client(**{"/dataservice/x": [429, "{}"]})
+        client.post("/dataservice/x", {})
+        self.assertEqual((len(gateway.requests), self.long_waits()), (2, [2.0]))
+        client, gateway = self.client(**{"/dataservice/x": [503, "{}"]})
+        client.get("/dataservice/x")
+        self.assertEqual(len(gateway.requests), 2)
+        client, gateway = self.client(**{"/dataservice/x": [503, "{}"]})
+        with self.assertRaises(vmanage.VManageError):
+            client.post("/dataservice/x", {})
+        self.assertEqual(len(gateway.requests), 1)
+
+    def test_logins_are_spaced_through_the_shared_stamp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stamp = Path(tmp) / "state" / "cloud_login.stamp"
+            client, _ = self.client(stamp)
+            client.login()
+            self.assertEqual(self.long_waits(), [], "nothing to wait for the first time")
+            client, _ = self.client(stamp)
+            client.login()
+            self.assertEqual(len(self.long_waits()), 1)
+            self.assertAlmostEqual(self.long_waits()[0], vmanage.CLOUD_LOGIN_INTERVAL, delta=1)
+            stamp.write_text(str(time.time() - 60))
+            client, _ = self.client(stamp)
+            client.login()
+            self.assertEqual(self.long_waits(), [])
+
+    def test_redirects_are_not_followed(self) -> None:
+        self.assertIsNone(vmanage._NoRedirect().redirect_request(None, None, 302, "", {}, "https://evil.example.com"))
 
 
 class ExecuteSyncTest(unittest.TestCase):

@@ -1,6 +1,7 @@
 .env
 *.env
 !sample.env
+*_token.txt
 state/
 config/selection.json
 output/

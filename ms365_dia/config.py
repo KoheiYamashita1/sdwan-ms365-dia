@@ -8,9 +8,12 @@ win over the .env file, which lets a scheduler override single keys.
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 import re
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -22,7 +25,10 @@ CUSTOM_APP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,55}\Z")
 CUSTOM_APP_SUFFIX = "-Custom"
 LOOPBACK_HOSTS = ("127.0.0.1", "::1", "localhost")
 POLICY_MODES = ("dedicated", "existing")
-CONNECTION_KEYS = ("VMANAGE_URL", "VMANAGE_USERNAME", "VMANAGE_PASSWORD")
+LOGIN_MODES = ("dedicated", "cloud")
+DEDICATED_KEYS = ("VMANAGE_URL", "VMANAGE_USERNAME", "VMANAGE_PASSWORD")
+CONNECTION_KEYS = ("VMANAGE_LOGIN_MODE",) + DEDICATED_KEYS + (
+    "VMANAGE_VERIFY_SSL", "VMANAGE_API_TOKEN", "VMANAGE_API_TOKEN_FILE")
 _SAFE_ENV_VALUE_RE = re.compile(r"^[A-Za-z0-9_./:,@+=-]*\Z")
 _ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
@@ -143,16 +149,96 @@ def validate_manager_url(value: str) -> str:
 
 
 @dataclass(frozen=True)
+class ApiToken:
+    """An API token (JWT) from a cloud-delivered Manager and what it says about itself."""
+
+    value: str = field(repr=False)
+    org: str
+    user: str = ""
+    expires: datetime | None = None
+
+
+def parse_api_token(text: str) -> ApiToken:
+    """Read a token, or the whole JSON document the Manager shows when it generates one.
+
+    The signature is not checked here (the gateway does that); the claims are only
+    used to find the organization name and to report an expired token early.
+    """
+    value = text.strip()
+    if value.startswith("{"):
+        try:
+            value = str(json.loads(value).get("token", "")).strip()
+        except json.JSONDecodeError as exc:
+            raise ConfigError("the API token is not valid JSON; paste only the token value") from exc
+    parts = value.split(".")
+    if len(parts) != 3 or not all(re.fullmatch(r"[A-Za-z0-9_-]+", part) for part in parts):
+        raise ConfigError("the API token must be a JWT (three parts separated by dots)")
+    try:
+        claims = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+    except ValueError as exc:
+        raise ConfigError("the API token could not be decoded") from exc
+    org = claims.get("tenant") if isinstance(claims, dict) else None
+    if not isinstance(org, str) or not org.strip():
+        raise ConfigError("the API token names no tenant; generate it in a cloud-delivered SD-WAN Manager")
+    expires = None
+    if isinstance(claims.get("exp"), (int, float)):
+        expires = datetime.fromtimestamp(claims["exp"], timezone.utc)
+        if expires <= datetime.now(timezone.utc):
+            raise ConfigError(f"the API token expired on {expires:%Y-%m-%d}; generate a new one")
+    return ApiToken(value=value, org=org.strip(), user=str(claims.get("sub", "")), expires=expires)
+
+
+def login_mode_of(env: dict[str, str]) -> str:
+    mode = env.get("VMANAGE_LOGIN_MODE", "").strip().lower() or "dedicated"
+    if mode not in LOGIN_MODES:
+        raise ConfigError(f"VMANAGE_LOGIN_MODE must be one of {', '.join(LOGIN_MODES)}")
+    return mode
+
+
+def load_api_token(env: dict[str, str]) -> ApiToken:
+    """VMANAGE_API_TOKEN, or the contents of VMANAGE_API_TOKEN_FILE."""
+    text = env.get("VMANAGE_API_TOKEN", "").strip()
+    file_value = env.get("VMANAGE_API_TOKEN_FILE", "").strip()
+    if not text and file_value:
+        path = Path(file_value).expanduser()
+        if not path.is_file():
+            raise ConfigError(f"VMANAGE_API_TOKEN_FILE not found: {path}")
+        text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        raise ConfigError("missing required settings: VMANAGE_API_TOKEN (or VMANAGE_API_TOKEN_FILE)")
+    return parse_api_token(text)
+
+
+@dataclass(frozen=True)
 class Connection:
-    url: str
-    username: str
-    password: str = field(repr=False)
+    """How to reach the Manager: URL and password (dedicated), or an API token (cloud)."""
+
+    url: str = ""
+    username: str = ""
+    password: str = field(default="", repr=False)
     verify_ssl: bool = False
     ca_cert: Path | None = None
+    api_token: ApiToken | None = None
+    login_stamp: Path | None = None  # shares the time of the last cloud login between processes
+
+    @property
+    def manager_id(self) -> str:
+        """What identifies this Manager in the state file; a cloud gateway's host name can change."""
+        return f"cloud:{self.api_token.org}" if self.api_token else self.url
+
+
+def state_file_of(env: dict[str, str]) -> Path:
+    return Path(env.get("STATE_FILE", "").strip() or "state/ms365_dia_state.json").expanduser()
+
+
+def cloud_connection(token: ApiToken, state_file: Path) -> Connection:
+    return Connection(api_token=token, login_stamp=state_file.with_name("cloud_login.stamp"))
 
 
 def load_connection(env: dict[str, str]) -> Connection:
-    missing = [key for key in CONNECTION_KEYS if not env.get(key, "").strip()]
+    if login_mode_of(env) == "cloud":
+        return cloud_connection(load_api_token(env), state_file_of(env))
+    missing = [key for key in DEDICATED_KEYS if not env.get(key, "").strip()]
     if missing:
         raise ConfigError("missing required settings: " + ", ".join(missing))
     ca_value = env.get("VMANAGE_CA_CERT", "").strip()
@@ -186,18 +272,14 @@ def load_web_options(env: dict[str, str]) -> WebOptions:
         raise ConfigError("WEB_PORT must be 1-65535")
     return WebOptions(
         host=host, port=port,
-        state_file=Path(env.get("STATE_FILE", "").strip() or "state/ms365_dia_state.json").expanduser(),
+        state_file=state_file_of(env),
         selection_file=Path(env.get("SELECTION_FILE", "").strip() or "config/selection.json").expanduser(),
     )
 
 
 @dataclass(frozen=True)
 class Settings:
-    vmanage_url: str
-    vmanage_username: str
-    vmanage_password: str = field(repr=False)
-    vmanage_verify_ssl: bool
-    vmanage_ca_cert: Path | None
+    connection: Connection
     policy_group: str
     target_devices: list[str]
     service_vpns: list[str]
@@ -282,11 +364,7 @@ def load_settings(env: dict[str, str]) -> Settings:
     output_value = env.get("OUTPUT_DIR", "").strip()
 
     return Settings(
-        vmanage_url=connection.url,
-        vmanage_username=connection.username,
-        vmanage_password=connection.password,
-        vmanage_verify_ssl=connection.verify_ssl,
-        vmanage_ca_cert=connection.ca_cert,
+        connection=connection,
         policy_group=env["POLICY_GROUP_NAME"].strip(),
         target_devices=split_list(env["TARGET_DEVICES"]),
         service_vpns=split_list(env.get("SERVICE_VPNS")),

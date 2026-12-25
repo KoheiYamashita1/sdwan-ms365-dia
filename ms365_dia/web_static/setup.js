@@ -14,14 +14,60 @@
     const pass = h("input", { type: "password", autocomplete: "current-password",
       placeholder: c.passwordSet ? "保存済み（変更するときだけ入力）" : "" });
     const verify = h("input", { type: "checkbox", checked: c.verifySsl });
+    const apiToken = h("input", { type: "password", autocomplete: "off" });
+    const tokenInfo = h("p", { class: "hint" });
     const result = h("div", {});
     const button = h("button", { class: "btn primary", type: "button" }, "接続テストして保存");
+
+    function showToken(connection) {
+      const saved = connection.apiToken;
+      apiToken.placeholder = saved ? "保存済み（変更するときだけ入力）" : "eyJ…";
+      tokenInfo.textContent = saved
+        ? `保存済みのトークン: 組織 ${saved.org}${saved.user ? ` ／ ${saved.user}` : ""}${saved.expires ? ` ／ 期限 ${fmtTime(saved.expires)}` : ""}`
+        : connection.apiTokenError ? `保存済みのトークンを使えません: ${connection.apiTokenError}`
+          : "SD-WAN Manager 右上のユーザー → My Profile → API token → Generate で発行します。組織名はトークンから読み取ります。";
+    }
+    showToken(c);
+
+    const dedicatedForm = h("div", {},
+      h("div", { class: "form-grid" },
+        h("label", { class: "field" }, "SD-WAN Manager の URL", url),
+        h("label", { class: "field" }, "ユーザー名", user),
+        h("label", { class: "field" }, "パスワード", pass)),
+      h("div", { class: "actions form-foot" },
+        h("label", { class: "check" }, verify, "証明書を検証する"),
+        h("span", { class: "hint" }, "（オフ: 自己署名証明書のエラーを無視します）")));
+    const cloudForm = h("div", {},
+      h("label", { class: "field" }, "API トークン（表示された JSON をそのまま貼り付けても構いません）", apiToken),
+      tokenInfo);
+
+    let mode = c.mode;
+    const tabs = [["dedicated", "専用コントローラ"], ["cloud", "クラウド版（共有）"]].map(([key, label]) =>
+      h("button", { type: "button", "data-mode": key, onclick: () => selectMode(key) }, label));
+    function selectMode(next) {
+      mode = next;
+      for (const tab of tabs) {
+        tab.classList.toggle("active", tab.dataset.mode === mode);
+        tab.setAttribute("aria-pressed", String(tab.dataset.mode === mode));
+      }
+      dedicatedForm.hidden = mode !== "dedicated";
+      cloudForm.hidden = mode !== "cloud";
+      result.replaceChildren();
+    }
+    selectMode(mode);
+
     button.addEventListener("click", () => busy(button, "接続しています…", async () => {
       try {
-        const data = await api("/api/connection", { url: url.value, username: user.value, password: pass.value, verifySsl: verify.checked });
+        const data = await api("/api/connection", mode === "cloud"
+          ? { mode, apiToken: apiToken.value }
+          : { mode, url: url.value, username: user.value, password: pass.value, verifySsl: verify.checked });
         pass.value = "";
-        pass.placeholder = "保存済み（変更するときだけ入力）";
-        result.replaceChildren(notice("ok", `接続できました（SD-WAN Manager ${data.managerVersion}）。.env に保存しました。`));
+        apiToken.value = "";
+        if (data.connection.passwordSet) pass.placeholder = "保存済み（変更するときだけ入力）";
+        showToken(data.connection);
+        result.replaceChildren(
+          notice("ok", `接続できました（SD-WAN Manager ${data.managerVersion}）。.env に保存しました。`),
+          data.managerChanged ? notice("warn", "接続先が変わりました。下の「vManage から収集する」で集め直し、設定適用ページで適用先を選び直してください。") : "");
         toast("接続情報を保存しました", "ok");
         App.refreshStatus();
       } catch (error) {
@@ -29,14 +75,9 @@
       }
     }));
     return card("接続情報", { step: "1", stepState: c.configured ? "done" : "", sub: `保存先: ${status.envFile}（権限 600、Git 管理外）` },
-      h("div", { class: "form-grid" },
-        h("label", { class: "field" }, "SD-WAN Manager の URL", url),
-        h("label", { class: "field" }, "ユーザー名", user),
-        h("label", { class: "field" }, "パスワード", pass)),
-      h("div", { class: "actions", id: "conn-actions" },
-        h("label", { class: "check" }, verify, "証明書を検証する"),
-        h("span", { class: "hint" }, "（オフ: 自己署名証明書のエラーを無視します）")),
-      h("div", { class: "actions" }, button),
+      h("div", { class: "segmented login-mode", role: "group", "aria-label": "コントローラの種類" }, ...tabs),
+      dedicatedForm, cloudForm,
+      h("div", { class: "actions form-foot" }, button),
       status.overrides.length ? notice("warn", `環境変数 ${status.overrides.join(", ")} が設定されているため、.env より環境変数が優先されます。`) : null,
       result);
   }

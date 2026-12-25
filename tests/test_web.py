@@ -23,7 +23,7 @@ from ms365_dia.selection import (
 from ms365_dia.sync import SyncResult
 from ms365_dia.vmanage import VManageError
 from tests.test_sync import ENDPOINTS_V1, ENDPOINTS_V2, ENV
-from tests.test_units import FakeLaunchctl
+from tests.test_units import FakeLaunchctl, make_token
 
 
 def traffic_policy(name: str, direction: str, vpns: list[str], managed: bool = False) -> dict:
@@ -270,6 +270,42 @@ class UnconfiguredTest(WebTestBase):
         self.assertEqual(status, 400)
         self.assertNotIn("VMANAGE_URL", parse_env_file(self.env_file))
 
+    def test_cloud_login_is_saved_beside_the_dedicated_one_without_echoing_the_token(self) -> None:
+        write_env_file(self.env_file, {"VMANAGE_URL": "https://manager.example.com",
+                                       "VMANAGE_USERNAME": "admin", "VMANAGE_PASSWORD": "s3cret pass"})
+        self.assertEqual(self.get("/api/status")[1]["connection"]["mode"], "dedicated")
+        token = make_token()
+        with mock.patch.object(web, "test_connection", return_value="20.18.5") as tested:
+            status, data = self.post("/api/connection", {"mode": "cloud", "apiToken": json.dumps({"token": token})})
+        self.assertEqual((status, data["managerChanged"]), (200, True), data)
+        self.assertEqual(tested.call_args[0][0].api_token.value, token)
+        self.assertEqual(data["connection"]["apiToken"]["org"], "example-org - 123456")
+        self.assertNotIn(token, json.dumps(data) + json.dumps(self.get("/api/status")[1]))
+        saved = parse_env_file(self.env_file)
+        self.assertEqual((saved["VMANAGE_LOGIN_MODE"], saved["VMANAGE_API_TOKEN"], saved["VMANAGE_PASSWORD"]),
+                         ("cloud", token, "s3cret pass"))
+        self.assertEqual(self.get("/api/status")[1]["connection"]["label"], "example-org - 123456")
+
+        with mock.patch.object(web, "test_connection", return_value="20.18.5") as tested:
+            status, data = self.post("/api/connection", {"mode": "cloud"})
+        self.assertEqual((status, data["managerChanged"]), (200, False))
+        self.assertEqual(tested.call_args[0][0].api_token.value, token, "a blank token keeps the saved one")
+
+        with mock.patch.object(web, "test_connection", return_value="20.15.1"):
+            status, _ = self.post("/api/connection", {"mode": "dedicated", "url": "https://manager.example.com",
+                                                      "username": "admin"})
+        saved = parse_env_file(self.env_file)
+        self.assertEqual((status, saved["VMANAGE_LOGIN_MODE"], saved["VMANAGE_API_TOKEN"]), (200, "dedicated", token))
+
+    def test_bad_cloud_input_is_refused_before_connecting(self) -> None:
+        before = self.env_file.read_text(encoding="utf-8")
+        with mock.patch.object(web, "test_connection") as tested:
+            for body in ({"mode": "cloud"}, {"mode": "cloud", "apiToken": "abc"}, {"mode": "bogus"},
+                         {"mode": "cloud", "apiToken": make_token(exp=1)}):
+                self.assertEqual(self.post("/api/connection", body)[0], 400, body)
+        tested.assert_not_called()
+        self.assertEqual(self.env_file.read_text(encoding="utf-8"), before)
+
     def test_catalog_without_snapshot_is_409(self) -> None:
         self.assertEqual(self.get("/api/catalog")[0], 409)
 
@@ -292,6 +328,16 @@ class TargetTest(WebTestBase):
                          ("dedicated", "Corporate_Users", "false"))
         self.assertEqual(saved["VMANAGE_PASSWORD"], ENV["VMANAGE_PASSWORD"], "other keys are kept")
         self.assertEqual(self.get("/api/target")[1]["diaInterfaces"], ["GigabitEthernet1"])
+
+    def test_status_reports_a_target_left_from_another_manager(self) -> None:
+        self.assertEqual(self.get("/api/status")[1]["targetProblem"], "", "nothing collected yet")
+        self.write_discovery()
+        self.assertEqual(self.post("/api/settings", {"target": self.base()})[0], 200)
+        self.assertEqual(self.get("/api/status")[1]["targetProblem"], "")
+        write_env_file(self.env_file, {"TARGET_DEVICES": "BR2,RT01"})
+        self.assertIn("RT01", self.get("/api/status")[1]["targetProblem"])
+        write_env_file(self.env_file, {"POLICY_GROUP_NAME": "Old-Group"})
+        self.assertIn("Old-Group", self.get("/api/status")[1]["targetProblem"])
 
     def test_existing_target(self) -> None:
         self.write_discovery()

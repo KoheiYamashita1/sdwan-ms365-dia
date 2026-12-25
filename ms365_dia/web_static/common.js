@@ -166,9 +166,9 @@ const App = (() => {
       const snap = s.latestSnapshot;
       const sched = s.schedule;
       target.replaceChildren(
-        row(s.connection.configured ? "ok" : "err", "vManage", s.connection.configured ? new URL(s.connection.url).host : "未設定"),
+        row(s.connection.configured ? "ok" : "err", "vManage", s.connection.configured ? s.connection.label : "未設定"),
         row(snap ? "ok" : "warn", "MS365", snap ? fmtTime(snap.fetchedAt) : "未取得"),
-        row(s.ready ? "ok" : "warn", "設定", s.ready ? "完了" : "未完了"),
+        row(s.ready && !s.targetProblem ? "ok" : "warn", "設定", !s.ready ? "未完了" : s.targetProblem ? "適用先を選び直し" : "完了"),
         row(s.job.running ? "run" : (s.lastRun ? (s.lastRun.ok ? "ok" : "err") : ""), "前回",
           s.job.running ? "実行中" : (s.lastRun ? `${KIND[s.lastRun.kind] || s.lastRun.kind} ${fmtTime(s.lastRun.finishedAt)}` : "なし")),
         row(sched && sched.loaded ? "ok" : "", "定期", sched && sched.installed ? `${sched.intervalHours} 時間ごと` : "未登録"));

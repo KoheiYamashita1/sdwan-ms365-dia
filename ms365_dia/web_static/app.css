@@ -23,9 +23,9 @@ a { color: var(--accent); text-decoration: none; } a:hover { text-decoration: un
 .nav a.active { background: var(--side-active); color: #fff; box-shadow: inset 3px 0 0 #2f95ff; }
 .nav svg { width: 18px; height: 18px; flex: none; }
 .nav .num { margin-left: auto; font-size: 11px; color: #7d8fa9; }
-.side-status { margin-top: auto; padding: 14px 18px 18px; border-top: 1px solid rgba(255,255,255,.07); font-size: 12px; display: grid; gap: 8px; }
-.side-status .row { display: flex; align-items: center; gap: 8px; color: #9fb0c8; }
-.side-status .row b { color: #e2e9f3; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-status { margin-top: auto; padding: 14px 18px 18px; border-top: 1px solid rgba(255,255,255,.07); font-size: 12px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.side-status .row { white-space: nowrap; display: flex; align-items: center; gap: 8px; color: #9fb0c8; }
+.side-status .row b { min-width: 0; color: #e2e9f3; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: #6b7a90; flex: none; }
 .dot.ok { background: #2fd08a; } .dot.warn { background: #ffb547; } .dot.err { background: #ff6b5e; } .dot.run { background: #4aa8ff; animation: pulse 1.2s infinite; }
 @keyframes pulse { 50% { opacity: .35; } }
@@ -105,7 +105,7 @@ td.num, th.num { text-align: right; }
 
 /* option cards (radio) */
 .options { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
-.option { border: 1.5px solid var(--line); border-radius: 10px; padding: 12px 14px; cursor: pointer; display: grid; gap: 4px; background: #fff; position: relative; }
+.option { min-width: 0; grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; border: 1.5px solid var(--line); border-radius: 10px; padding: 12px 14px; cursor: pointer; display: grid; gap: 4px; background: #fff; position: relative; }
 .option:hover { border-color: #b8c6da; }
 .option.selected { border-color: var(--accent); background: var(--accent-soft); }
 .option.disabled { cursor: not-allowed; opacity: .6; background: #fafbfc; }
@@ -116,6 +116,9 @@ td.num, th.num { text-align: right; }
 .segmented { display: inline-flex; background: #eef1f6; border-radius: 9px; padding: 3px; gap: 3px; }
 .segmented button { font: inherit; font-weight: 600; font-size: 13px; border: 0; background: transparent; padding: 7px 16px; border-radius: 7px; cursor: pointer; color: var(--muted); }
 .segmented button.active { background: #fff; color: var(--fg); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+
+.login-mode { margin-bottom: 16px; }
+.form-foot { margin: 12px 0; }
 
 /* MS365 groups */
 .group { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin-top: 10px; }
